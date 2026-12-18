@@ -1,0 +1,1533 @@
+use crate::components::meters::slider_with_bounds;
+use crate::components::{badge, eq_curve_canvas, gr_meter, level_meter, segmented_control, studio_toggle};
+use crate::state::{ActiveDrag, MagicMicApp, PopoverKind, SliderKey};
+use crate::theme;
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Context, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
+};
+use magicmic_core::{AiBackendId, AiBackendPreference, MaxineStatus, StageId};
+
+pub fn make_slider(
+    app: &mut MagicMicApp,
+    key: SliderKey,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    value_text: impl Into<SharedString>,
+    accent: Hsla,
+    cx: &mut Context<MagicMicApp>,
+) -> AnyElement {
+    let norm = app.slider_norm(key);
+    let bounds_cell = app.slider_bounds_cell(key);
+    let bounds_for_drag = bounds_cell.clone();
+    let entity = cx.entity().downgrade();
+    slider_with_bounds(
+        id,
+        label,
+        value_text,
+        norm,
+        accent,
+        bounds_cell,
+        move |frac, _window, cx| {
+            let bounds = bounds_for_drag.get();
+            let _ = entity.update(cx, |app, cx| {
+                app.active_drag = Some(ActiveDrag { key, bounds });
+                app.apply_slider_norm(key, frac);
+                cx.notify();
+            });
+        },
+    )
+}
+
+pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let show_vb_banner = app.devices.detected_virtual_cable_id.is_none();
+    let bypassed = app.profile.chain.master_bypass;
+    let popover = app.open_popover;
+
+    let mut root = div()
+        .size_full()
+        .relative()
+        .flex()
+        .flex_col()
+        .bg(theme::base_bg())
+        .text_color(theme::text_primary())
+        .child(render_top_bar(app, cx))
+        .child(
+            div()
+                .id("dashboard-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .when(show_vb_banner, |d| d.child(render_vb_cable_banner(cx)))
+                .child(render_meter_strip(app))
+                .when(bypassed, |d| {
+                    d.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(theme::CONTROL_RADIUS)
+                            .bg(theme::amber_soft())
+                            .border_1()
+                            .border_color(theme::with_alpha(theme::AMBER_HEX, 90))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::amber())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("Master Bypass is active — raw microphone audio is passing straight through."),
+                            )
+                            .child(
+                                div()
+                                    .id("bypass-resume-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::amber())
+                                    .text_color(theme::base_bg())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.toggle_master_bypass();
+                                        cx.notify();
+                                    }))
+                                    .child("Resume Processing"),
+                            ),
+                    )
+                })
+                .child(render_effect_cards(app, cx))
+                .when_some(app.status_toast.clone(), |d, (msg, _)| {
+                    d.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(theme::CONTROL_RADIUS)
+                            .bg(theme::elevated_bg())
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(msg),
+                    )
+                }),
+        );
+
+    if let Some(kind) = popover {
+        root = root.child(render_popover_layer(app, kind, cx));
+    }
+
+    root.into_any_element()
+}
+
+fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let input_label = app
+        .profile
+        .input_device_name
+        .clone()
+        .unwrap_or_else(|| "No mic detected".to_string());
+    let output_label = app
+        .profile
+        .output_device_name
+        .clone()
+        .unwrap_or_else(|| "Audition Only (No VB-Cable)".to_string());
+    let output_connected = app.profile.output_device_id.is_some() && app.engine_status.output_active;
+    let output_dot_color = if output_connected {
+        theme::green()
+    } else if app.devices.detected_virtual_cable_id.is_some() {
+        theme::accent_cyan()
+    } else {
+        theme::amber()
+    };
+
+    let active_ai = app.meters.active_ai_backend;
+    let (ai_label, ai_fg, ai_bg) = match active_ai {
+        AiBackendId::NvidiaMaxine => ("NVIDIA Maxine RTX", theme::green(), theme::green_soft()),
+        AiBackendId::DeepFilterNet => {
+            ("DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
+        }
+        AiBackendId::Bypass => {
+            if app.engine_status.maxine_status.is_available() {
+                ("RTX Maxine Ready", theme::green(), theme::green_soft())
+            } else {
+                ("DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
+            }
+        }
+    };
+
+    let bypassed = app.profile.chain.master_bypass;
+    let monitor_on = app.live_monitor;
+
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(9.0))
+        .bg(theme::card_bg())
+        .border_b_1()
+        .border_color(theme::border_color())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            // Left: Brand + Device Selectors + AI Status Pill
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pr(px(4.0))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(theme::accent_cyan()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("MagicMic"),
+                        ),
+                )
+                .child(selector_button(
+                    "input-selector-btn",
+                    "IN",
+                    input_label,
+                    theme::green(),
+                    app.engine_status.input_active,
+                    app.open_popover == Some(PopoverKind::InputDevice),
+                    cx.listener(|app, _, _, cx| {
+                        app.open_popover = if app.open_popover == Some(PopoverKind::InputDevice) {
+                            None
+                        } else {
+                            Some(PopoverKind::InputDevice)
+                        };
+                        cx.notify();
+                    }),
+                ))
+                .child(selector_button(
+                    "output-selector-btn",
+                    "OUT",
+                    output_label,
+                    output_dot_color,
+                    true,
+                    app.open_popover == Some(PopoverKind::OutputDevice),
+                    cx.listener(|app, _, _, cx| {
+                        app.open_popover = if app.open_popover == Some(PopoverKind::OutputDevice) {
+                            None
+                        } else {
+                            Some(PopoverKind::OutputDevice)
+                        };
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("ai-status-pill")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(99.0))
+                        .bg(ai_bg)
+                        .border_1()
+                        .border_color(if app.open_popover == Some(PopoverKind::AiInfo) {
+                            ai_fg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(ai_fg)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.open_popover = if app.open_popover == Some(PopoverKind::AiInfo) {
+                                None
+                            } else {
+                                Some(PopoverKind::AiInfo)
+                            };
+                            cx.notify();
+                        }))
+                        .child(ai_label),
+                ),
+        )
+        .child(
+            // Right: Master Bypass, Live Monitor, Guided Setup, Settings
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("master-bypass-btn")
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .border_1()
+                        .border_color(if bypassed {
+                            theme::amber()
+                        } else {
+                            theme::border_color()
+                        })
+                        .bg(if bypassed {
+                            theme::amber_soft()
+                        } else {
+                            theme::elevated_bg()
+                        })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if bypassed {
+                            theme::amber()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::elevated_hover()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_master_bypass();
+                            cx.notify();
+                        }))
+                        .child(if bypassed { "Bypassed" } else { "Bypass" }),
+                )
+                .child(
+                    div()
+                        .id("live-monitor-btn")
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .border_1()
+                        .border_color(if monitor_on {
+                            theme::accent_cyan()
+                        } else {
+                            theme::border_color()
+                        })
+                        .bg(if monitor_on {
+                            theme::accent_cyan_soft()
+                        } else {
+                            theme::elevated_bg()
+                        })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if monitor_on {
+                            theme::accent_cyan()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::text_primary()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_live_monitor();
+                            cx.notify();
+                        }))
+                        .child(if monitor_on {
+                            "Monitor On (🎧)"
+                        } else {
+                            "Monitor (🎧)"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("open-wizard-btn")
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::accent_cyan())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.open_wizard();
+                            cx.notify();
+                        }))
+                        .child("Run Guided Setup"),
+                )
+                .child(
+                    div()
+                        .id("settings-popover-btn")
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .border_1()
+                        .border_color(if app.open_popover == Some(PopoverKind::Settings) {
+                            theme::accent_cyan()
+                        } else {
+                            theme::border_color()
+                        })
+                        .bg(theme::elevated_bg())
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::elevated_hover()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.open_popover = if app.open_popover == Some(PopoverKind::Settings) {
+                                None
+                            } else {
+                                Some(PopoverKind::Settings)
+                            };
+                            cx.notify();
+                        }))
+                        .child("Settings"),
+                ),
+        )
+}
+
+fn selector_button(
+    id: &'static str,
+    prefix: &'static str,
+    label: String,
+    dot_color: Hsla,
+    show_bright_dot: bool,
+    open: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let display = if label.chars().count() > 22 {
+        let mut s: String = label.chars().take(21).collect();
+        s.push('…');
+        s
+    } else {
+        label
+    };
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(theme::CONTROL_RADIUS)
+        .bg(theme::elevated_bg())
+        .border_1()
+        .border_color(if open {
+            theme::accent_cyan()
+        } else {
+            theme::border_color()
+        })
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::elevated_hover()))
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(if show_bright_dot {
+                    dot_color
+                } else {
+                    theme::text_dim()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_dim())
+                .child(prefix),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_primary())
+                .child(display),
+        )
+        .child(div().text_size(px(9.5)).text_color(theme::text_dim()).child("▾"))
+}
+
+fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::elevated_bg())
+        .border_1()
+        .border_color(theme::with_alpha(theme::AMBER_HEX, 100))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge("Virtual Cable Needed for Apps", theme::amber(), theme::amber_soft()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Audition & Guided Setup work right away without it."),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child("1. Install free VB-Cable from vb-audio.com/Cable/   2. Click Re-scan Devices, then pick \"CABLE Output (VB-Audio Virtual Cable)\" in Discord / OBS / Zoom."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("vb-cable-download-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::amber())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .on_click(|_, _, _| {
+                            MagicMicApp::open_url("https://vb-audio.com/Cable/");
+                        })
+                        .child("Download VB-Cable"),
+                )
+                .child(
+                    div()
+                        .id("vb-cable-rescan-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .bg(theme::card_bg())
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::elevated_hover()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.rescan_devices();
+                            cx.notify();
+                        }))
+                        .child("Re-scan"),
+                ),
+        )
+}
+
+fn render_meter_strip(app: &MagicMicApp) -> impl IntoElement {
+    let m = app.meters;
+    let gate_thresh = if app.profile.chain.advanced.gate.enabled {
+        Some(app.profile.chain.advanced.gate.open_threshold_db)
+    } else {
+        None
+    };
+    let latency_ms = m.frame_time_us as f32 / 1000.0;
+
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .items_center()
+        .gap(px(16.0))
+        .child(level_meter(
+            "INPUT (MIC)",
+            m.input_rms_db,
+            m.input_peak_db,
+            app.input_peak_hold_db,
+            gate_thresh,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .border_x_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(3.0))
+                        .w(px(66.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_dim())
+                                .child("GATE"),
+                        )
+                        .child(if m.gate_open {
+                            badge("OPEN", theme::green(), theme::green_soft())
+                        } else {
+                            badge("CLOSED", theme::text_muted(), theme::elevated_bg())
+                        }),
+                )
+                .child(gr_meter("COMP GR", m.compressor_gr_db, 18.0, theme::amber()))
+                .child(gr_meter("DE-ESS GR", m.deesser_gr_db, 12.0, theme::red())),
+        )
+        .child(level_meter(
+            "OUTPUT (VIRTUAL MIC)",
+            m.output_rms_db,
+            m.output_peak_db,
+            app.output_peak_hold_db,
+            None,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.0))
+                .w(px(76.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(if latency_ms > 8.0 {
+                            theme::red()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .child(format!("{latency_ms:.2} ms")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(if m.xruns > 0 {
+                            theme::amber()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .child(format!("{} xruns", m.xruns)),
+                ),
+        )
+}
+
+fn render_effect_cards(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(render_noise_card(app, cx))
+                .child(render_gate_card(app, cx)),
+        )
+        .child(render_eq_card(app, cx))
+        .child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(render_deesser_card(app, cx))
+                .child(render_comp_card(app, cx)),
+        )
+}
+
+fn card_shell(
+    title: &'static str,
+    subtitle: &'static str,
+    enabled: bool,
+    stage: StageId,
+    expanded: bool,
+    expand_id: &'static str,
+    toggle_id: &'static str,
+    on_expand: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    cx: &mut Context<MagicMicApp>,
+    body: impl IntoElement,
+    advanced: Option<AnyElement>,
+    extra_header: Option<AnyElement>,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(280.0))
+        .p(px(13.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(if enabled {
+            theme::border_color()
+        } else {
+            theme::border_subtle()
+        })
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(studio_toggle(
+                            toggle_id,
+                            enabled,
+                            theme::accent_cyan(),
+                            cx.listener(move |app, _, _, cx| {
+                                let cur = app.profile.chain.stage_enabled(stage);
+                                app.profile.chain.set_stage_enabled(stage, !cur);
+                                app.push_params_to_engine();
+                                app.save_profile();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if enabled {
+                                            theme::text_primary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_dim())
+                                        .child(subtitle),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(extra_header, |d, el| d.child(el))
+                        .child(
+                            div()
+                                .id(expand_id)
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(theme::elevated_bg())
+                                .text_size(px(10.5))
+                                .text_color(if expanded {
+                                    theme::accent_cyan()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme::text_primary()))
+                                .on_click(on_expand)
+                                .child(if expanded { "Advanced ▴" } else { "Advanced ▾" }),
+                        ),
+                ),
+        )
+        .child(body)
+        .when_some(advanced, |d, adv| {
+            d.child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(adv),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_noise_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let enabled = app.profile.chain.advanced.ai.enabled;
+    let expanded = app.expanded.noise;
+    let dn_pct = (app.profile.chain.simple.denoise_strength * 100.0).round() as i32;
+    let dr_pct = (app.profile.chain.simple.dereverb_strength * 100.0).round() as i32;
+    let hpf_hz = app.profile.chain.advanced.hpf.cutoff_hz;
+    let pref = app.profile.ai_preference;
+
+    let s1 = make_slider(app, SliderKey::Denoise, "dash-denoise", "Background Noise", format!("{dn_pct}%"), theme::purple_ai(), cx);
+    let s2 = make_slider(app, SliderKey::Dereverb, "dash-dereverb", "Room Echo", format!("{dr_pct}%"), theme::purple_ai(), cx);
+
+    let adv = if expanded {
+        let hpf_s = make_slider(app, SliderKey::HpfCutoff, "dash-hpf-cutoff", "High-Pass Filter", format!("{hpf_hz:.0} Hz"), theme::accent_cyan(), cx);
+        let pref_idx = match pref {
+            AiBackendPreference::Auto => 0,
+            AiBackendPreference::NvidiaMaxine => 1,
+            AiBackendPreference::DeepFilterNet => 2,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(hpf_s)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(theme::text_muted()).child("AI Engine"))
+                        .child(segmented_control(
+                            "dash-ai-pref",
+                            &["Auto", "Maxine RTX", "DeepFilter CPU"],
+                            pref_idx,
+                            cx.listener(|app, idx: &usize, _, cx| {
+                                let p = match *idx {
+                                    0 => AiBackendPreference::Auto,
+                                    1 => AiBackendPreference::NvidiaMaxine,
+                                    _ => AiBackendPreference::DeepFilterNet,
+                                };
+                                app.set_ai_preference(p);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    card_shell(
+        "Noise & Room Echo",
+        "AI voice isolation & dereverb",
+        enabled,
+        StageId::AiEnhance,
+        expanded,
+        "expand-noise",
+        "toggle-noise",
+        cx.listener(|app, _, _, cx| {
+            app.expanded.noise = !app.expanded.noise;
+            cx.notify();
+        }),
+        cx,
+        div().flex().flex_col().gap(px(8.0)).child(s1).child(s2),
+        adv,
+        None,
+    )
+}
+
+fn render_gate_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let enabled = app.profile.chain.advanced.gate.enabled;
+    let expanded = app.expanded.gate;
+    let sens_pct = (app.profile.chain.simple.gate_sensitivity * 100.0).round() as i32;
+    let g = app.profile.chain.advanced.gate.clone();
+    let gate_open = app.meters.gate_open;
+
+    let s1 = make_slider(
+        app,
+        SliderKey::GateSensitivity,
+        "dash-gate-sens",
+        "Sensitivity",
+        format!("{sens_pct}%"),
+        theme::accent_cyan(),
+        cx,
+    );
+
+    let gate_pill = if gate_open {
+        badge("OPEN", theme::green(), theme::green_soft())
+    } else {
+        badge("CLOSED", theme::text_muted(), theme::elevated_bg())
+    };
+
+    let adv = if expanded {
+        let a1 = make_slider(app, SliderKey::GateOpen, "dash-gate-open", "Open Threshold", format!("{:.1} dB", g.open_threshold_db), theme::accent_cyan(), cx);
+        let a2 = make_slider(app, SliderKey::GateClose, "dash-gate-close", "Close Threshold", format!("{:.1} dB", g.close_threshold_db), theme::accent_cyan(), cx);
+        let a3 = make_slider(app, SliderKey::GateAttack, "dash-gate-atk", "Attack", format!("{:.1} ms", g.attack_ms), theme::accent_cyan(), cx);
+        let a4 = make_slider(app, SliderKey::GateHold, "dash-gate-hold", "Hold", format!("{:.0} ms", g.hold_ms), theme::accent_cyan(), cx);
+        let a5 = make_slider(app, SliderKey::GateRelease, "dash-gate-rel", "Release", format!("{:.0} ms", g.release_ms), theme::accent_cyan(), cx);
+        let a6 = make_slider(app, SliderKey::GateRange, "dash-gate-range", "Floor Range", format!("{:.0} dB", g.range_db), theme::accent_cyan(), cx);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().flex().gap(px(10.0)).child(a1).child(a2))
+                .child(div().flex().gap(px(10.0)).child(a3).child(a4))
+                .child(div().flex().gap(px(10.0)).child(a5).child(a6))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    card_shell(
+        "Noise Gate",
+        "Silences pauses between sentences",
+        enabled,
+        StageId::Gate,
+        expanded,
+        "expand-gate",
+        "toggle-gate",
+        cx.listener(|app, _, _, cx| {
+            app.expanded.gate = !app.expanded.gate;
+            cx.notify();
+        }),
+        cx,
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(s1)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(format!(
+                        "Opens at {:.1} dB  •  Closes at {:.1} dB  •  Floor {:.0} dB",
+                        g.open_threshold_db, g.close_threshold_db, g.range_db
+                    )),
+            ),
+        adv,
+        Some(gate_pill.into_any_element()),
+    )
+}
+
+fn render_eq_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let enabled = app.profile.chain.advanced.eq.enabled;
+    let expanded = app.expanded.eq;
+    let eq = app.profile.chain.advanced.eq.clone();
+    let warmth = app.profile.chain.simple.eq_warmth;
+    let clarity = app.profile.chain.simple.eq_clarity;
+    let brightness = app.profile.chain.simple.eq_brightness;
+
+    let s1 = make_slider(app, SliderKey::EqWarmth, "dash-eq-warmth", "Warmth", format!("{warmth:+.2}"), theme::accent_cyan(), cx);
+    let s2 = make_slider(app, SliderKey::EqClarity, "dash-eq-clarity", "Clarity", format!("{clarity:+.2}"), theme::accent_cyan(), cx);
+    let s3 = make_slider(app, SliderKey::EqBrightness, "dash-eq-bright", "Brightness", format!("{brightness:+.2}"), theme::accent_cyan(), cx);
+
+    let reset_btn = div()
+        .id("dash-eq-reset")
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme::border_color())
+        .text_size(px(10.5))
+        .text_color(theme::text_muted())
+        .cursor_pointer()
+        .hover(|s| s.text_color(theme::text_primary()))
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.reset_eq_to_baseline();
+            cx.notify();
+        }))
+        .child("Reset to Baseline")
+        .into_any_element();
+
+    let adv = if expanded {
+        const BAND_NAMES: [&str; 5] = ["Low Shelf", "Mud Cut", "Body", "Presence", "Air"];
+        const EQ_F_IDS: [&str; 5] = ["eq-f-0", "eq-f-1", "eq-f-2", "eq-f-3", "eq-f-4"];
+        const EQ_G_IDS: [&str; 5] = ["eq-g-0", "eq-g-1", "eq-g-2", "eq-g-3", "eq-g-4"];
+        const EQ_Q_IDS: [&str; 5] = ["eq-q-0", "eq-q-1", "eq-q-2", "eq-q-3", "eq-q-4"];
+        let mut band_rows = div().flex().flex_col().gap(px(6.0));
+        for i in 0..5 {
+            let b = &eq.bands[i];
+            let f_text = if b.freq_hz >= 1000.0 {
+                format!("{:.1} kHz", b.freq_hz / 1000.0)
+            } else {
+                format!("{:.0} Hz", b.freq_hz)
+            };
+            let sf = make_slider(app, SliderKey::EqBandFreq(i), EQ_F_IDS[i], format!("{} Freq", BAND_NAMES[i]), f_text, theme::accent_cyan(), cx);
+            let sg = make_slider(app, SliderKey::EqBandGain(i), EQ_G_IDS[i], "Gain", format!("{:+.1} dB", b.gain_db), theme::green(), cx);
+            let sq = make_slider(app, SliderKey::EqBandQ(i), EQ_Q_IDS[i], "Q", format!("{:.2}", b.q), theme::text_muted(), cx);
+            band_rows = band_rows.child(div().flex().gap(px(10.0)).child(sf).child(sg).child(sq));
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(eq_curve_canvas(eq.clone(), 120.0))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(9.5))
+                        .text_color(theme::text_dim())
+                        .child("20 Hz")
+                        .child("100 Hz")
+                        .child("500 Hz")
+                        .child("1 kHz")
+                        .child("5 kHz")
+                        .child("20 kHz"),
+                )
+                .child(band_rows)
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    card_shell(
+        "Voice EQ",
+        "5-band tonal shaping around your mic baseline",
+        enabled,
+        StageId::Eq,
+        expanded,
+        "expand-eq",
+        "toggle-eq",
+        cx.listener(|app, _, _, cx| {
+            app.expanded.eq = !app.expanded.eq;
+            cx.notify();
+        }),
+        cx,
+        div().flex().gap(px(14.0)).child(s1).child(s2).child(s3),
+        adv,
+        Some(reset_btn),
+    )
+}
+
+fn render_deesser_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let enabled = app.profile.chain.advanced.deesser.enabled;
+    let expanded = app.expanded.deesser;
+    let amt_pct = (app.profile.chain.simple.deess_amount * 100.0).round() as i32;
+    let d = app.profile.chain.advanced.deesser.clone();
+
+    let s1 = make_slider(
+        app,
+        SliderKey::DeEssAmount,
+        "dash-deess-amt",
+        "Sibilance Control",
+        format!("{amt_pct}%"),
+        theme::red(),
+        cx,
+    );
+
+    let adv = if expanded {
+        let a1 = make_slider(app, SliderKey::DeEssCenter, "dash-deess-hz", "Center Freq", format!("{:.0} Hz", d.center_hz), theme::red(), cx);
+        let a2 = make_slider(app, SliderKey::DeEssQ, "dash-deess-q", "Q Width", format!("{:.2}", d.q), theme::red(), cx);
+        let a3 = make_slider(app, SliderKey::DeEssThresh, "dash-deess-thr", "Threshold", format!("{:.1} dB", d.threshold_db), theme::red(), cx);
+        let a4 = make_slider(app, SliderKey::DeEssMaxCut, "dash-deess-cut", "Max Cut", format!("{:.1} dB", d.max_cut_db), theme::red(), cx);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().flex().gap(px(10.0)).child(a1).child(a2))
+                .child(div().flex().gap(px(10.0)).child(a3).child(a4))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    card_shell(
+        "De-Esser",
+        "Tames harsh 'S' and 'T' sounds",
+        enabled,
+        StageId::DeEsser,
+        expanded,
+        "expand-deesser",
+        "toggle-deesser",
+        cx.listener(|app, _, _, cx| {
+            app.expanded.deesser = !app.expanded.deesser;
+            cx.notify();
+        }),
+        cx,
+        div().flex().flex_col().gap(px(8.0)).child(s1).child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme::text_dim())
+                .child(format!(
+                    "Targeting {:.0} Hz  •  Max cut {:.1} dB",
+                    d.center_hz, d.max_cut_db
+                )),
+        ),
+        adv,
+        None,
+    )
+}
+
+fn render_comp_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let enabled = app.profile.chain.advanced.compressor.enabled;
+    let expanded = app.expanded.comp;
+    let even_pct = (app.profile.chain.simple.comp_evenness * 100.0).round() as i32;
+    let out_db = app.profile.chain.simple.output_gain_db;
+    let c = app.profile.chain.advanced.compressor.clone();
+    let lim = app.profile.chain.advanced.limiter.clone();
+
+    let s1 = make_slider(
+        app,
+        SliderKey::CompEvenness,
+        "dash-comp-even",
+        "Voice Evenness",
+        format!("{even_pct}%"),
+        theme::amber(),
+        cx,
+    );
+    let s2 = make_slider(
+        app,
+        SliderKey::OutputGain,
+        "dash-out-gain",
+        "Output Level",
+        format!("{out_db:+.1} dB"),
+        theme::green(),
+        cx,
+    );
+
+    let adv = if expanded {
+        let a1 = make_slider(app, SliderKey::CompThresh, "dash-comp-thr", "Threshold", format!("{:.1} dB", c.threshold_db), theme::amber(), cx);
+        let a2 = make_slider(app, SliderKey::CompRatio, "dash-comp-ratio", "Ratio", format!("{:.1}:1", c.ratio), theme::amber(), cx);
+        let a3 = make_slider(app, SliderKey::CompKnee, "dash-comp-knee", "Knee", format!("{:.1} dB", c.knee_db), theme::amber(), cx);
+        let a4 = make_slider(app, SliderKey::CompAttack, "dash-comp-atk", "Attack", format!("{:.1} ms", c.attack_ms), theme::amber(), cx);
+        let a5 = make_slider(app, SliderKey::CompRelease, "dash-comp-rel", "Release", format!("{:.0} ms", c.release_ms), theme::amber(), cx);
+        let a6 = make_slider(app, SliderKey::CompMakeup, "dash-comp-mk", "Makeup Gain", format!("{:+.1} dB", c.makeup_gain_db), theme::green(), cx);
+        let a7 = make_slider(app, SliderKey::LimiterCeiling, "dash-lim-ceil", "Limiter Ceiling", format!("{:.1} dB", lim.ceiling_db), theme::red(), cx);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().flex().gap(px(10.0)).child(a1).child(a2))
+                .child(div().flex().gap(px(10.0)).child(a3).child(a4))
+                .child(div().flex().gap(px(10.0)).child(a5).child(a6))
+                .child(a7)
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    card_shell(
+        "Compressor & Limiter",
+        "Broadcast consistency with peak protection",
+        enabled,
+        StageId::Compressor,
+        expanded,
+        "expand-comp",
+        "toggle-comp",
+        cx.listener(|app, _, _, cx| {
+            app.expanded.comp = !app.expanded.comp;
+            cx.notify();
+        }),
+        cx,
+        div().flex().flex_col().gap(px(8.0)).child(s1).child(s2),
+        adv,
+        None,
+    )
+}
+
+fn render_popover_layer(
+    app: &MagicMicApp,
+    kind: PopoverKind,
+    cx: &mut Context<MagicMicApp>,
+) -> impl IntoElement {
+    let panel = match kind {
+        PopoverKind::InputDevice => render_input_device_popover(app, cx).into_any_element(),
+        PopoverKind::OutputDevice => render_output_device_popover(app, cx).into_any_element(),
+        PopoverKind::AiInfo => render_ai_info_popover(app, cx).into_any_element(),
+        PopoverKind::Settings => render_settings_popover(app, cx).into_any_element(),
+    };
+
+    div()
+        .id("popover-backdrop")
+        .absolute()
+        .top(px(46.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .bg(theme::with_alpha(0x000000, 90))
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.open_popover = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("popover-panel")
+                .absolute()
+                .top(px(6.0))
+                .left(if matches!(kind, PopoverKind::InputDevice | PopoverKind::OutputDevice | PopoverKind::AiInfo) {
+                    px(110.0)
+                } else {
+                    px(600.0)
+                })
+                .right(if matches!(kind, PopoverKind::Settings) {
+                    px(14.0)
+                } else {
+                    px(320.0)
+                })
+                .max_w(px(380.0))
+                .p(px(12.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .shadow_lg()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(panel),
+        )
+}
+
+fn render_input_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let mut list = div().flex().flex_col().gap(px(4.0));
+    list = list.child(
+        div()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted())
+            .pb(px(4.0))
+            .child("Select Input Microphone"),
+    );
+    if app.devices.inputs.is_empty() {
+        list = list.child(
+            div()
+                .text_xs()
+                .text_color(theme::text_dim())
+                .py(px(8.0))
+                .child("No active microphones detected."),
+        );
+    } else {
+        for (i, dev) in app.devices.inputs.iter().enumerate() {
+            let active = app.profile.input_device_id.as_deref() == Some(dev.id.as_str());
+            let id = dev.id.clone();
+            let name = dev.name.clone();
+            let has_match = dev.suggested_mic_id.is_some();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pick-in-{i}")))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        theme::accent_cyan_soft()
+                    } else {
+                        theme::elevated_bg()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::elevated_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.select_input_device(id.clone(), name.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active {
+                                theme::accent_cyan()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .child(dev.name.clone()),
+                    )
+                    .when(has_match, |d| {
+                        d.child(badge("Auto", theme::green(), theme::green_soft()))
+                    }),
+            );
+        }
+    }
+    list
+}
+
+fn render_output_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let mut list = div().flex().flex_col().gap(px(4.0));
+    list = list.child(
+        div()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted())
+            .pb(px(4.0))
+            .child("Select Virtual Output (VB-Cable)"),
+    );
+    let none_active = app.profile.output_device_id.is_none();
+    list = list.child(
+        div()
+            .id("pick-out-none")
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(5.0))
+            .bg(if none_active {
+                theme::accent_cyan_soft()
+            } else {
+                theme::elevated_bg()
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::elevated_hover()))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.select_output_device(None, None);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if none_active {
+                        theme::accent_cyan()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child("None — Audition Only (Null Sink)"),
+            ),
+    );
+    for (i, dev) in app.devices.outputs.iter().enumerate() {
+        let active = app.profile.output_device_id.as_deref() == Some(dev.id.as_str());
+        let id = dev.id.clone();
+        let name = dev.name.clone();
+        let is_vc = dev.is_virtual_cable;
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("pick-out-{i}")))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme::accent_cyan_soft()
+                } else {
+                    theme::elevated_bg()
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::elevated_hover()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.select_output_device(Some(id.clone()), Some(name.clone()));
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if active {
+                            theme::accent_cyan()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .child(dev.name.clone()),
+                )
+                .when(is_vc, |d| {
+                    d.child(badge("Virtual Cable", theme::green(), theme::green_soft()))
+                }),
+        );
+    }
+    list
+}
+
+fn render_ai_info_popover(app: &MagicMicApp, _cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let detail = match &app.engine_status.maxine_status {
+        MaxineStatus::Available { dll_path } => {
+            format!("NVIDIA Maxine Audio Effects SDK detected at:\n{dll_path}")
+        }
+        MaxineStatus::RedistributableMissingOnRtx => {
+            "An NVIDIA RTX GPU was detected, but the free NVIDIA Audio Effects Redistributable is missing. Install it to unlock ultra-low-latency GPU denoise + dereverb! Meanwhile, MagicMic is running DeepFilterNet on CPU."
+                .to_string()
+        }
+        MaxineStatus::UnsupportedOrNotFound { reason } => {
+            format!(
+                "Using built-in DeepFilterNet3 (CPU) for studio-grade 48 kHz voice isolation. Maxine RTX status: {reason}"
+            )
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child("AI Noise & Echo Engine"),
+        )
+        .child(div().text_xs().text_color(theme::text_muted()).child(detail))
+        .child(
+            div()
+                .id("nv-sdk-link")
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::elevated_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .text_xs()
+                .text_color(theme::accent_cyan())
+                .cursor_pointer()
+                .on_click(|_, _, _| {
+                    MagicMicApp::open_url(
+                        "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/",
+                    );
+                })
+                .child("Open NVIDIA Audio Effects SDK page →"),
+        )
+}
+
+fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let pref_idx = match app.profile.ai_preference {
+        AiBackendPreference::Auto => 0,
+        AiBackendPreference::NvidiaMaxine => 1,
+        AiBackendPreference::DeepFilterNet => 2,
+    };
+
+    let mut monitor_list = div().flex().flex_col().gap(px(3.0));
+    let mon_none = app.profile.monitor_device_id.is_none();
+    monitor_list = monitor_list.child(
+        div()
+            .id("pick-mon-default")
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(if mon_none {
+                theme::accent_cyan_soft()
+            } else {
+                theme::elevated_bg()
+            })
+            .text_xs()
+            .text_color(theme::text_primary())
+            .cursor_pointer()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.select_monitor_device(None, None);
+                cx.notify();
+            }))
+            .child("System Default Output"),
+    );
+    for (i, dev) in app.devices.outputs.iter().filter(|d| !d.is_virtual_cable).enumerate() {
+        let active = app.profile.monitor_device_id.as_deref() == Some(dev.id.as_str());
+        let id = dev.id.clone();
+        let name = dev.name.clone();
+        monitor_list = monitor_list.child(
+            div()
+                .id(SharedString::from(format!("pick-mon-{i}")))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .bg(if active {
+                    theme::accent_cyan_soft()
+                } else {
+                    theme::elevated_bg()
+                })
+                .text_xs()
+                .text_color(if active {
+                    theme::accent_cyan()
+                } else {
+                    theme::text_primary()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.select_monitor_device(Some(id.clone()), Some(name.clone()));
+                    cx.notify();
+                }))
+                .child(dev.name.clone()),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("Settings"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Headphone Monitor Output"),
+                )
+                .child(monitor_list),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child("Start minimized with Windows"),
+                )
+                .child(studio_toggle(
+                    "autostart-toggle",
+                    app.autostart_active,
+                    theme::accent_cyan(),
+                    cx.listener(|app, _, _, cx| {
+                        app.toggle_start_with_windows();
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("AI Backend Preference"),
+                )
+                .child(segmented_control(
+                    "settings-ai-pref",
+                    &["Auto", "Maxine", "CPU"],
+                    pref_idx,
+                    cx.listener(|app, idx: &usize, _, cx| {
+                        let p = match *idx {
+                            0 => AiBackendPreference::Auto,
+                            1 => AiBackendPreference::NvidiaMaxine,
+                            _ => AiBackendPreference::DeepFilterNet,
+                        };
+                        app.set_ai_preference(p);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .id("settings-rescan-btn")
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::elevated_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .text_xs()
+                .text_color(theme::text_primary())
+                .cursor_pointer()
+                .flex()
+                .justify_center()
+                .hover(|s| s.bg(theme::elevated_hover()))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.rescan_devices();
+                    cx.notify();
+                }))
+                .child("Re-scan Audio Devices"),
+        )
+}

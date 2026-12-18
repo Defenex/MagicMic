@@ -1,0 +1,1224 @@
+use crate::components::{
+    badge, eq_curve_canvas, level_meter, segmented_control, waveform_bar,
+};
+use crate::state::{AuditionChoice, EqTasteChoice, MagicMicApp, SliderKey, WizardStep};
+use crate::theme;
+use crate::views::dashboard::make_slider;
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use magicmic_calibration::{CALIBRATION_PHRASE, GainStatus};
+use magicmic_core::{InterfaceKind, MicArchetype, StageId};
+
+const STEPPER_LABELS: [&str; 7] = [
+    "Hardware",
+    "Capture",
+    "Noise",
+    "Gate",
+    "EQ / De-Ess",
+    "Dynamics",
+    "Finish",
+];
+
+pub fn render_wizard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let step = app.wizard_step;
+    let body = match step {
+        WizardStep::Hardware => render_step_hardware(app, cx),
+        WizardStep::CaptureGain => render_step_capture_gain(app, cx),
+        WizardStep::CaptureSilence => render_step_capture_silence(app, cx),
+        WizardStep::CaptureSpeech => render_step_capture_speech(app, cx),
+        WizardStep::TuneNoise => render_step_tune_noise(app, cx),
+        WizardStep::TuneGate => render_step_tune_gate(app, cx),
+        WizardStep::TuneEqDeEsser => render_step_tune_eq_deesser(app, cx),
+        WizardStep::TuneCompressor => render_step_tune_compressor(app, cx),
+        WizardStep::Finish => render_step_finish(app, cx),
+    };
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(theme::base_bg())
+        .text_color(theme::text_primary())
+        .child(render_wizard_header(step, cx))
+        .child(
+            div()
+                .id("wizard-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .px(px(20.0))
+                .py(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(body),
+        )
+        .when(step.has_audition_bar(), |d| {
+            d.child(render_audition_bar(app, cx))
+        })
+        .child(render_wizard_footer(step, cx))
+        .into_any_element()
+}
+
+fn render_wizard_header(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let active_idx = step.stepper_index();
+    let mut stepper = div().flex().items_center().gap(px(6.0));
+    for (i, &label) in STEPPER_LABELS.iter().enumerate() {
+        let done = i < active_idx;
+        let current = i == active_idx;
+        stepper = stepper.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(9.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .bg(if current {
+                            theme::accent_cyan()
+                        } else if done {
+                            theme::green_soft()
+                        } else {
+                            theme::elevated_bg()
+                        })
+                        .text_color(if current {
+                            theme::base_bg()
+                        } else if done {
+                            theme::green()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .child(if done { "✓".to_string() } else { format!("{}", i + 1) }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if current {
+                            theme::text_primary()
+                        } else if done {
+                            theme::text_muted()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .font_weight(if current {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .child(label),
+                ),
+        );
+    }
+
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .bg(theme::card_bg())
+        .border_b_1()
+        .border_color(theme::border_color())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("Guided Setup Wizard"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::accent_cyan())
+                        .child(step.title()),
+                ),
+        )
+        .child(stepper)
+        .child(
+            div()
+                .id("wizard-cancel-btn")
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .border_1()
+                .border_color(theme::border_color())
+                .bg(theme::elevated_bg())
+                .text_xs()
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::text_primary()))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.cancel_wizard();
+                    cx.notify();
+                }))
+                .child("Exit Setup"),
+        )
+}
+
+fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let selected_mic_id = app.wizard_hardware.mic_id.clone();
+    let selected_arch = app.wizard_hardware.archetype;
+    let interface_kind = app.wizard_hardware.interface.kind;
+    let inline_preamp = app.wizard_hardware.interface.has_inline_preamp;
+    let search_query = app.mic_search_query.clone();
+    let search_focused = app.mic_search_focused;
+    let hits = app.catalog.search_mics(&search_query);
+
+    let suggested_id = app
+        .profile
+        .input_device_id
+        .as_deref()
+        .and_then(|id| app.devices.inputs.iter().find(|d| d.id == id))
+        .and_then(|d| d.suggested_mic_id.clone());
+
+    let mut mic_grid = div().flex().flex_wrap().gap(px(6.0));
+    for (i, mic) in hits.iter().take(24).enumerate() {
+        let is_selected = selected_mic_id.as_deref() == Some(mic.id.as_str());
+        let is_suggested = suggested_id.as_deref() == Some(mic.id.as_str());
+        let mic_id = mic.id.clone();
+        let arch = mic.archetype;
+        mic_grid = mic_grid.child(
+            div()
+                .id(SharedString::from(format!("wiz-mic-{i}")))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(if is_selected {
+                    theme::accent_cyan_soft()
+                } else {
+                    theme::elevated_bg()
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme::accent_cyan()
+                } else {
+                    theme::border_subtle()
+                })
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::border_color()))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.select_wizard_mic(Some(mic_id.clone()), arch);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_selected {
+                                    theme::accent_cyan()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .child(mic.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme::text_dim())
+                                .child(mic.category.display_name()),
+                        ),
+                )
+                .when(is_suggested, |d| {
+                    d.child(badge("USB Match", theme::green(), theme::green_soft()))
+                }),
+        );
+    }
+
+    let mut arch_row = div().flex().gap(px(8.0));
+    for (i, &arch) in MicArchetype::ALL.iter().enumerate() {
+        let active = selected_mic_id.is_none() && selected_arch == arch;
+        arch_row = arch_row.child(
+            div()
+                .id(SharedString::from(format!("wiz-arch-{i}")))
+                .flex_1()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(if active {
+                    theme::accent_cyan_soft()
+                } else {
+                    theme::elevated_bg()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme::accent_cyan()
+                } else {
+                    theme::border_subtle()
+                })
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active {
+                    theme::accent_cyan()
+                } else {
+                    theme::text_primary()
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.select_wizard_mic(None, arch);
+                    cx.notify();
+                }))
+                .child(arch.display_name()),
+        );
+    }
+
+    let iface_idx = match interface_kind {
+        InterfaceKind::UsbDirect => 0,
+        InterfaceKind::Motherboard35mm => 1,
+        InterfaceKind::XlrEntry => 2,
+        InterfaceKind::XlrPro => 3,
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Choose your microphone (40+ curated studio & USB presets)"),
+                        )
+                        .when_some(suggested_id, |d, _| {
+                            d.child(badge("USB mic auto-detected", theme::green(), theme::green_soft()))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("wiz-mic-search")
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::base_bg())
+                        .border_1()
+                        .border_color(if search_focused {
+                            theme::accent_cyan()
+                        } else {
+                            theme::border_color()
+                        })
+                        .cursor_text()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.mic_search_focused = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if search_query.is_empty() {
+                                    theme::text_dim()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .child(if search_query.is_empty() {
+                                    "Click & type to filter mics (e.g. Shure, Wave, Yeti, Rode)..."
+                                        .to_string()
+                                } else {
+                                    search_query.clone()
+                                }),
+                        )
+                        .when(!search_query.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id("wiz-search-clear")
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.mic_search_query.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("Clear"),
+                            )
+                        }),
+                )
+                .child(mic_grid)
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Don't see your exact model? Pick the closest archetype:"),
+                        )
+                        .child(arch_row),
+                ),
+        )
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child("Connection / Audio Interface"),
+                        )
+                        .child(segmented_control(
+                            "wiz-iface",
+                            &["USB Direct", "3.5mm PC Jack", "XLR Entry", "XLR Pro"],
+                            iface_idx,
+                            cx.listener(|app, idx: &usize, _, cx| {
+                                let kind = match *idx {
+                                    0 => InterfaceKind::UsbDirect,
+                                    1 => InterfaceKind::Motherboard35mm,
+                                    2 => InterfaceKind::XlrEntry,
+                                    _ => InterfaceKind::XlrPro,
+                                };
+                                app.set_wizard_interface(kind);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("wiz-preamp-btn")
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(if inline_preamp {
+                            theme::green_soft()
+                        } else {
+                            theme::elevated_bg()
+                        })
+                        .border_1()
+                        .border_color(if inline_preamp {
+                            theme::green()
+                        } else {
+                            theme::border_color()
+                        })
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if inline_preamp {
+                            theme::green()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_wizard_inline_preamp();
+                            cx.notify();
+                        }))
+                        .child(if inline_preamp {
+                            "✓ Inline Preamp / Cloudlifter"
+                        } else {
+                            "Inline Preamp / Cloudlifter"
+                        }),
+                ),
+        )
+        .when(!app.wizard_baseline_notes.is_empty(), |d| {
+            let mut notes = div()
+                .p(px(12.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::elevated_bg())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_cyan())
+                        .child("Baseline Notes"),
+                );
+            for n in &app.wizard_baseline_notes {
+                notes = notes.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!("• {n}")),
+                );
+            }
+            d.child(notes)
+        })
+        .into_any_element()
+}
+
+fn render_step_capture_gain(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let checking = app.gain_checking;
+    let m = app.meters;
+
+    div()
+        .p(px(18.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("Step 2a: Check Your Input Gain"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("Speak at your normal streaming/call volume for a few seconds. Aim for peaks between -12 dB and -6 dB (emerald to early amber) with zero clipping."),
+        )
+        .child(level_meter(
+            "LIVE MICROPHONE INPUT",
+            m.input_rms_db,
+            m.input_peak_db,
+            app.input_peak_hold_db,
+            None,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("wiz-gain-check-btn")
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(if checking { theme::red() } else { theme::accent_cyan() })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_gain_check();
+                            cx.notify();
+                        }))
+                        .child(if checking {
+                            "Stop & Analyze Gain"
+                        } else {
+                            "Start Gain Check"
+                        }),
+                ),
+        )
+        .when_some(app.gain_report.clone(), |d, report| {
+            let (label, fg, bg) = match report.status {
+                GainStatus::TooQuiet => ("Too Quiet", theme::amber(), theme::amber_soft()),
+                GainStatus::Optimal => ("Optimal", theme::green(), theme::green_soft()),
+                GainStatus::Clipping => ("Clipping!", theme::red(), theme::red_soft()),
+            };
+            d.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(badge(label, fg, bg))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(format!(
+                                        "RMS {:.1} dBFS  •  Peak {:.1} dBFS  •  Suggested delta {:+.1} dB",
+                                        report.rms_db, report.peak_db, report.suggested_delta_db
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(report.advice),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_step_capture_silence(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let rec = app.recording_silence;
+    let progress = if rec {
+        app.silence_started_at
+            .map(|t| (t.elapsed().as_secs_f32() / 4.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    } else if app.silence_report.is_some() {
+        1.0
+    } else {
+        0.0
+    };
+
+    div()
+        .p(px(18.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("Step 2b: Capture 4 Seconds of Room Silence"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("Stay quiet and let MagicMic listen to your room's baseline noise floor (PC fans, AC hum, desk rumble)."),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(14.0))
+                .rounded(px(7.0))
+                .bg(theme::base_bg())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(progress))
+                        .bg(if rec {
+                            theme::accent_cyan()
+                        } else {
+                            theme::green()
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("wiz-silence-btn")
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(if rec { theme::amber() } else { theme::accent_cyan() })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if app.recording_silence {
+                                app.finish_silence_capture();
+                            } else {
+                                app.start_silence_capture();
+                            }
+                            cx.notify();
+                        }))
+                        .child(if rec {
+                            format!("Listening... {:.1}s left (click to stop)", (1.0 - progress) * 4.0)
+                        } else if app.silence_report.is_some() {
+                            "Re-capture 4s Room Silence".to_string()
+                        } else {
+                            "Capture 4s Room Silence".to_string()
+                        }),
+                ),
+        )
+        .when_some(app.silence_report.clone(), |d, rep| {
+            d.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(theme::elevated_bg())
+                    .flex()
+                    .gap(px(16.0))
+                    .child(metric_chip("Noise Floor RMS", format!("{:.1} dB", rep.rms_db)))
+                    .child(metric_chip("AC Hum Ratio", format!("{:.0}%", rep.hum_ratio * 100.0)))
+                    .child(metric_chip("Rumble (<100 Hz)", format!("{:.0}%", rep.rumble_ratio * 100.0)))
+                    .child(metric_chip("Hiss (>4 kHz)", format!("{:.0}%", rep.hiss_ratio * 100.0))),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let rec = app.recording_speech;
+    let has_buf = app.speech_buffer.is_some();
+
+    div()
+        .p(px(18.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("Step 2c: Record Calibration Phrase"),
+        )
+        .child(
+            div()
+                .p(px(14.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::elevated_bg())
+                .border_1()
+                .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 90))
+                .text_sm()
+                .text_color(theme::text_primary())
+                .child(format!("\"{CALIBRATION_PHRASE}\"")),
+        )
+        .child(waveform_bar(app.speech_waveform.clone(), if has_buf { 1.0 } else { 0.0 }, 74.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("wiz-speech-btn")
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(if rec { theme::red() } else { theme::accent_cyan() })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_speech_capture();
+                            cx.notify();
+                        }))
+                        .child(if rec {
+                            "Stop Recording & Analyze"
+                        } else if has_buf {
+                            "Re-record Phrase"
+                        } else {
+                            "Record Speech Phrase"
+                        }),
+                )
+                .when_some(app.speech_report.clone(), |d, rep| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::green())
+                            .child(format!(
+                                "Analyzed {:.1}s  •  Active RMS {:.1} dB  •  SNR {:.1} dB",
+                                rep.duration_secs, rep.active_rms_db, rep.snr_db
+                            )),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn insight_banner(app: &MagicMicApp, stages: &[StageId]) -> Option<AnyElement> {
+    let cal = app.calibration_result.as_ref()?;
+    let matched: Vec<_> = cal.insights.iter().filter(|i| stages.contains(&i.stage)).collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let mut box_el = div()
+        .p(px(10.0))
+        .rounded(theme::CONTROL_RADIUS)
+        .bg(theme::accent_cyan_soft())
+        .border_1()
+        .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 90))
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+    for ins in matched {
+        box_el = box_el.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(badge(ins.stage.display_name(), theme::accent_cyan(), theme::base_bg()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(ins.headline.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(ins.detail.clone()),
+                ),
+        );
+    }
+    Some(box_el.into_any_element())
+}
+
+fn render_step_tune_noise(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let p = app.wizard_chain_draft.clone();
+    let insight = insight_banner(app, &[StageId::Hpf, StageId::AiEnhance]);
+    let s1 = make_slider(app, SliderKey::Denoise, "wiz-dn", "Background Noise", format!("{:.0}%", p.simple.denoise_strength * 100.0), theme::purple_ai(), cx);
+    let s2 = make_slider(app, SliderKey::Dereverb, "wiz-dr", "Room Echo", format!("{:.0}%", p.simple.dereverb_strength * 100.0), theme::purple_ai(), cx);
+    let s3 = make_slider(app, SliderKey::HpfCutoff, "wiz-hpf", "High-Pass Filter", format!("{:.0} Hz", p.advanced.hpf.cutoff_hz), theme::accent_cyan(), cx);
+
+    div()
+        .p(px(16.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(insight, |d, el| d.child(el))
+        .child(s1)
+        .child(s2)
+        .child(s3)
+        .into_any_element()
+}
+
+fn render_step_tune_gate(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let p = app.wizard_chain_draft.clone();
+    let insight = insight_banner(app, &[StageId::Gate]);
+    let s1 = make_slider(app, SliderKey::GateSensitivity, "wiz-gate-sens", "Gate Sensitivity", format!("{:.0}%", p.simple.gate_sensitivity * 100.0), theme::accent_cyan(), cx);
+    let adv_open = app.wizard_advanced_open;
+    let adv = if adv_open {
+        let a1 = make_slider(app, SliderKey::GateOpen, "wiz-g-open", "Open Threshold", format!("{:.1} dB", p.advanced.gate.open_threshold_db), theme::accent_cyan(), cx);
+        let a2 = make_slider(app, SliderKey::GateClose, "wiz-g-close", "Close Threshold", format!("{:.1} dB", p.advanced.gate.close_threshold_db), theme::accent_cyan(), cx);
+        let a3 = make_slider(app, SliderKey::GateRange, "wiz-g-range", "Floor Range", format!("{:.0} dB", p.advanced.gate.range_db), theme::accent_cyan(), cx);
+        Some(div().flex().flex_col().gap(px(6.0)).child(a1).child(a2).child(a3))
+    } else {
+        None
+    };
+
+    div()
+        .p(px(16.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(insight, |d, el| d.child(el))
+        .child(s1)
+        .child(wizard_adv_toggle(adv_open, cx))
+        .when_some(adv, |d, el| d.child(el))
+        .into_any_element()
+}
+
+fn render_step_tune_eq_deesser(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let p = app.wizard_chain_draft.clone();
+    let insight = insight_banner(app, &[StageId::Eq, StageId::DeEsser]);
+    let eq_taste_pair = app.calibration_result.as_ref().map(|c| c.eq_taste_pair.clone());
+    let cur_taste = app.eq_taste;
+
+    let s1 = make_slider(app, SliderKey::EqWarmth, "wiz-eq-w", "Warmth", format!("{:+.2}", p.simple.eq_warmth), theme::accent_cyan(), cx);
+    let s2 = make_slider(app, SliderKey::EqClarity, "wiz-eq-c", "Clarity", format!("{:+.2}", p.simple.eq_clarity), theme::accent_cyan(), cx);
+    let s3 = make_slider(app, SliderKey::EqBrightness, "wiz-eq-b", "Brightness", format!("{:+.2}", p.simple.eq_brightness), theme::accent_cyan(), cx);
+    let s4 = make_slider(app, SliderKey::DeEssAmount, "wiz-deess", "De-Esser (Sibilance)", format!("{:.0}%", p.simple.deess_amount * 100.0), theme::red(), cx);
+
+    div()
+        .p(px(16.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(insight, |d, el| d.child(el))
+        .when_some(eq_taste_pair, |d, pair| {
+            let idx = match cur_taste {
+                EqTasteChoice::Calibrated => 0,
+                EqTasteChoice::OptionA => 1,
+                EqTasteChoice::OptionB => 2,
+            };
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p(px(8.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(theme::elevated_bg())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("Optional A/B EQ Taste Compare"),
+                    )
+                    .child(segmented_control(
+                        "wiz-eq-ab",
+                        &["Calibrated", &pair.option_a_label, &pair.option_b_label],
+                        idx,
+                        cx.listener(|app, i: &usize, _, cx| {
+                            let choice = match *i {
+                                1 => EqTasteChoice::OptionA,
+                                2 => EqTasteChoice::OptionB,
+                                _ => EqTasteChoice::Calibrated,
+                            };
+                            app.set_eq_taste(choice);
+                            cx.notify();
+                        }),
+                    )),
+            )
+        })
+        .child(eq_curve_canvas(p.advanced.eq.clone(), 110.0))
+        .child(div().flex().gap(px(12.0)).child(s1).child(s2).child(s3))
+        .child(s4)
+        .into_any_element()
+}
+
+fn render_step_tune_compressor(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let p = app.wizard_chain_draft.clone();
+    let insight = insight_banner(app, &[StageId::Compressor, StageId::Limiter]);
+    let s1 = make_slider(app, SliderKey::CompEvenness, "wiz-comp-ev", "Voice Evenness", format!("{:.0}%", p.simple.comp_evenness * 100.0), theme::amber(), cx);
+    let s2 = make_slider(app, SliderKey::OutputGain, "wiz-out-g", "Output Level", format!("{:+.1} dB", p.simple.output_gain_db), theme::green(), cx);
+    let adv_open = app.wizard_advanced_open;
+    let adv = if adv_open {
+        let a1 = make_slider(app, SliderKey::CompThresh, "wiz-c-thr", "Threshold", format!("{:.1} dB", p.advanced.compressor.threshold_db), theme::amber(), cx);
+        let a2 = make_slider(app, SliderKey::CompRatio, "wiz-c-ratio", "Ratio", format!("{:.1}:1", p.advanced.compressor.ratio), theme::amber(), cx);
+        let a3 = make_slider(app, SliderKey::LimiterCeiling, "wiz-l-ceil", "Limiter Ceiling", format!("{:.1} dB", p.advanced.limiter.ceiling_db), theme::red(), cx);
+        Some(div().flex().flex_col().gap(px(6.0)).child(a1).child(a2).child(a3))
+    } else {
+        None
+    };
+
+    div()
+        .p(px(16.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(insight, |d, el| d.child(el))
+        .child(s1)
+        .child(s2)
+        .child(wizard_adv_toggle(adv_open, cx))
+        .when_some(adv, |d, el| d.child(el))
+        .into_any_element()
+}
+
+fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let is_final = app.audition_choice != AuditionChoice::Unfiltered;
+
+    div()
+        .p(px(18.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(badge("Ready", theme::green(), theme::green_soft()))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("Your studio voice profile is ready!"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .p(px(10.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::elevated_bg())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child("Compare Raw vs Final processed voice using the audition bar below:"),
+                )
+                .child(segmented_control(
+                    "wiz-raw-final",
+                    &["Raw Mic", "Final Studio Voice"],
+                    if is_final { 1 } else { 0 },
+                    cx.listener(|app, idx: &usize, _, cx| {
+                        app.set_audition_choice(if *idx == 0 {
+                            AuditionChoice::Unfiltered
+                        } else {
+                            AuditionChoice::AfterStep
+                        });
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::base_bg())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_cyan())
+                        .child("Quick tip for Discord / OBS / Zoom"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Select \"CABLE Output (VB-Audio Virtual Cable)\" as your microphone input in Discord, OBS, or Zoom to send your processed studio voice everywhere."),
+                ),
+        )
+        .child(
+            div()
+                .id("wiz-save-activate-btn")
+                .self_start()
+                .px(px(16.0))
+                .py(px(9.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::green())
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::base_bg())
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.finish_wizard_and_save();
+                    cx.notify();
+                }))
+                .child("Save & Activate Profile"),
+        )
+        .into_any_element()
+}
+
+fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let playing = app.audition_playing;
+    let progress = app.audition_progress();
+
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(9.0))
+        .bg(theme::card_bg())
+        .border_t_1()
+        .border_color(theme::border_color())
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .id("audition-play-btn")
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(if playing {
+                    theme::amber()
+                } else {
+                    theme::accent_cyan()
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::base_bg())
+                .cursor_pointer()
+                .flex_shrink_0()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.toggle_audition_playing();
+                    cx.notify();
+                }))
+                .child(if playing { "Pause Loop" } else { "Play Loop" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .child(waveform_bar(app.speech_waveform.clone(), progress, 36.0)),
+        )
+        .child(segmented_control(
+            "audition-tap",
+            &["Unfiltered (1)", "Before step (2)", "After step (3)"],
+            app.audition_choice.index(),
+            cx.listener(|app, idx: &usize, _, cx| {
+                app.set_audition_choice(AuditionChoice::from_index(*idx));
+                cx.notify();
+            }),
+        ))
+}
+
+fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(9.0))
+        .bg(theme::card_bg())
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .id("wiz-back-btn")
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::elevated_bg())
+                .border_1()
+                .border_color(theme::border_color())
+                .text_xs()
+                .text_color(if step == WizardStep::Hardware {
+                    theme::text_dim()
+                } else {
+                    theme::text_primary()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    if app.wizard_step != WizardStep::Hardware {
+                        let prev = app.wizard_step.prev();
+                        app.set_wizard_step(prev);
+                        cx.notify();
+                    }
+                }))
+                .child("← Back"),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme::text_dim())
+                .child("Tip: Press keys 1 / 2 / 3 during Audition to compare stages instantly."),
+        )
+        .child(if step == WizardStep::Finish {
+            div()
+                .id("wiz-footer-save")
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::green())
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::base_bg())
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.finish_wizard_and_save();
+                    cx.notify();
+                }))
+                .child("Save & Activate")
+        } else {
+            div()
+                .id("wiz-next-btn")
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::accent_cyan())
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::base_bg())
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    let next = app.wizard_step.next();
+                    app.set_wizard_step(next);
+                    cx.notify();
+                }))
+                .child("Next →")
+        })
+}
+
+fn wizard_adv_toggle(open: bool, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    div()
+        .id("wiz-adv-toggle")
+        .self_start()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(theme::elevated_bg())
+        .text_xs()
+        .text_color(if open {
+            theme::accent_cyan()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.wizard_advanced_open = !app.wizard_advanced_open;
+            cx.notify();
+        }))
+        .child(if open { "Hide Advanced ▴" } else { "Show Advanced ▾" })
+}
+
+fn metric_chip(label: &'static str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().text_size(px(10.0)).text_color(theme::text_dim()).child(label))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(value),
+        )
+}

@@ -10,6 +10,7 @@ magicmic-dsp = { workspace = true }
 magicmic-calibration = { workspace = true }
 magicmic-audio = { workspace = true }
 gpui = { workspace = true }
+gpui_platform = { workspace = true }
 gpui-component = { workspace = true }
 tray-icon = { workspace = true }
 crossbeam-channel = { workspace = true }

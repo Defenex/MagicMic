@@ -1,8 +1,16 @@
+pub mod devices;
+pub mod engine;
+pub mod resample;
+pub mod sink;
+
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use magicmic_core::{AuditionTap, ChainParams, MaxineStatus, SharedMeters};
 use std::sync::Arc;
 use thiserror::Error;
+
+pub use devices::{discover_devices, is_virtual_cable_name};
+pub use sink::WasapiRenderSink;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -54,8 +62,6 @@ impl AudioOutputSink for NullSink {
         Ok(())
     }
 }
-
-pub struct WasapiRenderSink;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -119,25 +125,285 @@ impl AudioEngineHandle {
     }
 }
 
-pub fn discover_devices() -> DeviceDiscoveryReport {
-    DeviceDiscoveryReport::default()
-}
-
 pub struct AudioEngine;
 
-impl AudioEngine {
-    pub fn start(
-        initial_params: ChainParams,
-        _input_device_id: Option<String>,
-        _output_device_id: Option<String>,
-        _monitor_device_id: Option<String>,
-    ) -> AudioEngineHandle {
-        let (tx, _rx) = crossbeam_channel::bounded(64);
-        AudioEngineHandle {
-            commands: tx,
-            params: Arc::new(ArcSwap::from_pointee(initial_params)),
-            meters: Arc::new(SharedMeters::new()),
-            status: Arc::new(ArcSwap::from_pointee(EngineStatus::default())),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resample::{
+        decode_wasapi_bytes_to_mono, encode_mono_to_wasapi_bytes, expand_mono_to_interleaved,
+        mixdown_to_mono, MonoResampler,
+    };
+    use magicmic_core::StageId;
+    use magicmic_dsp::{FRAME_SIZE, SAMPLE_RATE};
+    use std::f32::consts::PI;
+    use std::time::Duration;
+    use wasapi::SampleType;
+
+    fn sine_wave(freq_hz: f32, sample_rate: u32, num_samples: usize, amp: f32) -> Vec<f32> {
+        (0..num_samples)
+            .map(|i| amp * (2.0 * PI * freq_hz * i as f32 / sample_rate as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn discover_devices_handles_zero_endpoints_without_panicking() {
+        let report = discover_devices();
+        // On a headless VM this will normally be empty; verify structural integrity either way.
+        if let Some(vc_id) = &report.detected_virtual_cable_id {
+            assert!(report
+                .outputs
+                .iter()
+                .any(|o| o.id == *vc_id && o.is_virtual_cable));
         }
+    }
+
+    #[test]
+    fn virtual_cable_name_matching() {
+        assert!(is_virtual_cable_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_virtual_cable_name("vb-audio point"));
+        assert!(is_virtual_cable_name("VoiceMeeter Input (VB-Audio)"));
+        assert!(is_virtual_cable_name("Virtual Audio Cable Line 1"));
+        assert!(!is_virtual_cable_name("Speakers (Realtek(R) Audio)"));
+        assert!(!is_virtual_cable_name("Shure MV7 USB Microphone"));
+    }
+
+    #[test]
+    fn mono_mixdown_and_expansion_round_trip() {
+        let stereo = vec![0.2, 0.6, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0];
+        let mut mono = Vec::new();
+        mixdown_to_mono(&stereo, 2, &mut mono);
+        assert_eq!(mono.len(), 4);
+        assert!((mono[0] - 0.4).abs() < 1e-6);
+        assert!((mono[1] - (-0.5)).abs() < 1e-6);
+        assert!((mono[2] - 0.5).abs() < 1e-6);
+        assert!(mono[3].abs() < 1e-6);
+
+        let mut expanded = Vec::new();
+        expand_mono_to_interleaved(&mono, 3, &mut expanded);
+        assert_eq!(expanded.len(), 12);
+        for (i, chunk) in expanded.chunks_exact(3).enumerate() {
+            assert_eq!(chunk, &[mono[i], mono[i], mono[i]]);
+        }
+    }
+
+    #[test]
+    fn wasapi_sample_format_encode_decode_helpers() {
+        let src = vec![0.0_f32, 0.5, -0.5, 0.25];
+        let mut bytes = Vec::new();
+        let mut decoded = Vec::new();
+
+        for (sample_type, bits, valid, tol) in [
+            (SampleType::Float, 32, 32, 1e-6),
+            (SampleType::Int, 16, 16, 1e-4),
+            (SampleType::Int, 24, 24, 1e-5),
+            (SampleType::Int, 32, 24, 1e-5),
+            (SampleType::Int, 32, 32, 1e-6),
+        ] {
+            encode_mono_to_wasapi_bytes(&src, 2, bits, valid, sample_type, &mut bytes).unwrap();
+            decode_wasapi_bytes_to_mono(&bytes, 2, bits, sample_type, &mut decoded);
+            assert_eq!(decoded.len(), src.len());
+            for (a, b) in src.iter().zip(decoded.iter()) {
+                assert!(
+                    (a - b).abs() < tol,
+                    "format {sample_type:?} {valid}/{bits}: expected {a}, got {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resampler_48k_bypass_is_exact() {
+        let input = sine_wave(1000.0, 48_000, 960, 0.5);
+        let mut r = MonoResampler::new(48_000, 48_000).unwrap();
+        assert!(r.is_bypass());
+        let mut out = Vec::new();
+        r.process_append(&input, &mut out).unwrap();
+        assert_eq!(out, input);
+    }
+
+    fn verify_round_trip(device_rate: u32) {
+        let freq = 440.0_f32;
+        let duration_secs = 0.5_f32;
+        let in_len = (device_rate as f32 * duration_secs) as usize;
+        let input = sine_wave(freq, device_rate, in_len, 0.5);
+
+        let mut up = MonoResampler::new(device_rate, SAMPLE_RATE).unwrap();
+        let mut down = MonoResampler::new(SAMPLE_RATE, device_rate).unwrap();
+
+        let mut mid = Vec::new();
+        let mut out = Vec::new();
+        for chunk in input.chunks(256) {
+            up.process_append(chunk, &mut mid).unwrap();
+        }
+        up.flush_append(&mut mid).unwrap();
+        for chunk in mid.chunks(FRAME_SIZE) {
+            down.process_append(chunk, &mut out).unwrap();
+        }
+        down.flush_append(&mut out).unwrap();
+
+        // Check mid-signal length is close to input length (within chunk/delay tolerance).
+        let expected = in_len as isize;
+        assert!(
+            (out.len() as isize - expected).abs() < (device_rate as isize / 10),
+            "unexpected length for {device_rate} Hz round-trip: got {}, expected ~{expected}",
+            out.len()
+        );
+
+        // Verify steady-state RMS energy is preserved and finite.
+        let skip = out.len() / 5;
+        let end = out.len() * 4 / 5;
+        let slice = &out[skip..end];
+        assert!(slice.iter().all(|s| s.is_finite()));
+        let rms_in =
+            (input[in_len / 5..in_len * 4 / 5].iter().map(|s| s * s).sum::<f32>()
+                / (in_len * 3 / 5) as f32)
+                .sqrt();
+        let rms_out = (slice.iter().map(|s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
+        assert!(
+            (rms_out - rms_in).abs() < 0.05,
+            "RMS mismatch for {device_rate} Hz round-trip: in={rms_in:.4}, out={rms_out:.4}"
+        );
+    }
+
+    #[test]
+    fn resampler_44100_to_48000_round_trip() {
+        verify_round_trip(44_100);
+    }
+
+    #[test]
+    fn resampler_96000_to_48000_round_trip() {
+        verify_round_trip(96_000);
+    }
+
+    #[test]
+    fn null_sink_accepts_frames() {
+        let mut sink = NullSink::new(SAMPLE_RATE);
+        assert_eq!(sink.sample_rate(), SAMPLE_RATE);
+        assert!(sink.write_mono_frame(&[0.0; FRAME_SIZE]).is_ok());
+    }
+
+    #[test]
+    fn wasapi_render_sink_returns_err_for_missing_device() {
+        let res = WasapiRenderSink::open(Some("nonexistent-endpoint-id-12345".to_string()));
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn engine_starts_and_shuts_down_gracefully_without_endpoints() {
+        let handle = AudioEngine::start(
+            ChainParams::default(),
+            Some("missing-mic-id".to_string()),
+            None,
+            None,
+        );
+        assert!(handle.status().running);
+
+        // Wait (up to 2s) for the capture worker to observe the missing device.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            let s = handle.status();
+            if s.last_error.is_some() || std::time::Instant::now() >= deadline {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.running);
+        assert!(!status.input_active);
+        assert!(!status.output_active);
+        assert!(status.last_error.is_some());
+
+        // Exercise commands while headless.
+        handle.update_params(ChainParams::default());
+        handle
+            .commands
+            .send(EngineCommand::SetCaptureMode(CaptureMode::RecordingSilence))
+            .unwrap();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        handle
+            .commands
+            .send(EngineCommand::TakeCapturedBuffer { reply: reply_tx })
+            .unwrap();
+        let buf = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(buf.is_empty());
+
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionBuffer(Some(Arc::new(vec![
+                0.0;
+                FRAME_SIZE * 4
+            ]))))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionTap(AuditionTap::AfterStage(
+                StageId::Eq,
+            )))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionEqAbOverride(Some([0.0; 5])))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionPlaying(true))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionPlaying(false))
+            .unwrap();
+
+        handle.commands.send(EngineCommand::Shutdown).unwrap();
+        for _ in 0..50 {
+            if !handle.status().running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!handle.status().running);
+    }
+
+    #[test]
+    fn engine_headless_capture_record_and_monitor_pipeline() {
+        let (handle, mut cap_prod, mut out_cons, mut mon_cons, join) =
+            engine::start_headless_for_test(ChainParams::default());
+
+        handle
+            .commands
+            .send(EngineCommand::SetCaptureMode(CaptureMode::RecordingSpeech))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetLiveMonitor(true))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let test_samples = sine_wave(440.0, SAMPLE_RATE, FRAME_SIZE * 3, 0.25);
+        let (pushed, remaining) = cap_prod.push_partial_slice(&test_samples);
+        assert_eq!(pushed.len(), test_samples.len());
+        assert!(remaining.is_empty());
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Output and monitor ring buffers should have received processed frames.
+        let mut out_buf = vec![0.0; FRAME_SIZE * 3];
+        let mut mon_buf = vec![0.0; FRAME_SIZE * 3];
+        let (out_popped, _) = out_cons.pop_partial_slice(&mut out_buf);
+        let (mon_popped, _) = mon_cons.pop_partial_slice(&mut mon_buf);
+        assert_eq!(out_popped.len(), FRAME_SIZE * 3);
+        assert_eq!(mon_popped.len(), FRAME_SIZE * 3);
+
+        // Recorded buffer must contain exact raw 48 kHz samples.
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        handle
+            .commands
+            .send(EngineCommand::TakeCapturedBuffer { reply: reply_tx })
+            .unwrap();
+        let captured = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(captured, test_samples);
+
+        handle.commands.send(EngineCommand::Shutdown).unwrap();
+        join.join().unwrap();
+        assert!(!handle.status().running);
     }
 }

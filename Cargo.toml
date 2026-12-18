@@ -36,12 +36,14 @@ rustfft = "6.4.1"
 rubato = "5.1.1"
 libloading = "0.9.1"
 deep-filter-rt = "0.2.0"
+ndarray = "0.17"
 
 # Windows Audio
 wasapi = "0.28.0"
 
 # UI & Tray
 gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 gpui-component = "1.0.0"
 tray-icon = { version = "0.28.0", default-features = false }
 
