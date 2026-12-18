@@ -12,15 +12,8 @@ use gpui::{
 use magicmic_calibration::{CALIBRATION_PHRASE, GainStatus};
 use magicmic_core::{InterfaceKind, MicArchetype, StageId, UserProfile};
 
-const STEPPER_LABELS: [&str; 7] = [
-    "Hardware",
-    "Capture",
-    "Noise",
-    "Gate",
-    "EQ / De-Ess",
-    "Dynamics",
-    "Finish",
-];
+const MAIN_STEPPER_LABELS: [&str; 3] = ["Hardware", "Capture", "Review & Apply"];
+const ADV_STEPPER_LABELS: [&str; 4] = ["Noise", "Gate", "EQ / De-Ess", "Dynamics"];
 
 pub fn render_wizard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
     let step = app.wizard_step;
@@ -64,9 +57,13 @@ pub fn render_wizard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> An
 }
 
 fn render_wizard_header(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
-    let active_idx = step.stepper_index();
-    let mut stepper = div().flex().items_center().gap(px(6.0));
-    for (i, &label) in STEPPER_LABELS.iter().enumerate() {
+    let (labels, active_idx): (&[&str], usize) = if let Some(adv_idx) = step.advanced_tune_index() {
+        (&ADV_STEPPER_LABELS, adv_idx)
+    } else {
+        (&MAIN_STEPPER_LABELS, step.stepper_index())
+    };
+    let mut stepper = div().flex().items_center().gap(px(8.0));
+    for (i, &label) in labels.iter().enumerate() {
         let done = i < active_idx;
         let current = i == active_idx;
         stepper = stepper.child(
@@ -152,22 +149,48 @@ fn render_wizard_header(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
         .child(stepper)
         .child(
             div()
-                .id("wizard-cancel-btn")
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(theme::CONTROL_RADIUS)
-                .border_1()
-                .border_color(theme::border_color())
-                .bg(theme::elevated_bg())
-                .text_xs()
-                .text_color(theme::text_muted())
-                .cursor_pointer()
-                .hover(|s| s.text_color(theme::text_primary()))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.cancel_wizard();
-                    cx.notify();
-                }))
-                .child("Exit Setup"),
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(step.is_advanced_tune(), |d| {
+                    d.child(
+                        div()
+                            .id("wizard-back-review-btn")
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(theme::CONTROL_RADIUS)
+                            .border_1()
+                            .border_color(theme::accent_cyan())
+                            .bg(theme::accent_cyan_soft())
+                            .text_xs()
+                            .text_color(theme::accent_cyan())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.set_wizard_step(WizardStep::Finish);
+                                cx.notify();
+                            }))
+                            .child("← Back to Review"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("wizard-cancel-btn")
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .bg(theme::elevated_bg())
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::text_primary()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.cancel_wizard();
+                            cx.notify();
+                        }))
+                        .child("Exit Setup"),
+                ),
         )
 }
 
@@ -1196,6 +1219,11 @@ fn render_step_tune_compressor(app: &mut MagicMicApp, cx: &mut Context<MagicMicA
 
 fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
     let is_final = app.audition_choice != AuditionChoice::Unfiltered;
+    let insights = app
+        .calibration_result
+        .as_ref()
+        .map(|c| c.insights.clone())
+        .unwrap_or_default();
 
     div()
         .p(px(18.0))
@@ -1216,7 +1244,7 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                     div()
                         .text_base()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child("Your studio voice profile is ready!"),
+                        .child("Your voice setup is calibrated and ready!"),
                 ),
         )
         .child(
@@ -1231,11 +1259,11 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                     div()
                         .text_xs()
                         .text_color(theme::text_primary())
-                        .child("Compare Raw vs Final processed voice using the audition bar below:"),
+                        .child("Compare Raw Mic vs Processed Voice using the audition bar below:"),
                 )
                 .child(segmented_control(
                     "wiz-raw-final",
-                    &["Raw Mic", "Final Studio Voice"],
+                    &["Raw Mic", "Processed Voice"],
                     if is_final { 1 } else { 0 },
                     cx.listener(|app, idx: &usize, _, cx| {
                         app.set_audition_choice(if *idx == 0 {
@@ -1247,6 +1275,41 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                     }),
                 )),
         )
+        .when(!insights.is_empty(), |d| {
+            let mut list = div()
+                .p(px(12.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::accent_cyan_soft())
+                .border_1()
+                .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 90))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::accent_cyan())
+                        .child("AUTO-CALCULATED SUMMARY"),
+                );
+            for ins in insights {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge(ins.stage.display_name(), theme::accent_cyan(), theme::base_bg()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(ins.headline),
+                        ),
+                );
+            }
+            d.child(list)
+        })
         .child(
             div()
                 .p(px(12.0))
@@ -1268,14 +1331,15 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Select \"CABLE Output (VB-Audio Virtual Cable)\" as your microphone input in Discord, OBS, or Zoom to send your processed studio voice everywhere."),
+                        .child("Select \"CABLE Output (VB-Audio Virtual Cable)\" as your microphone input in Discord, OBS, or Zoom to send your processed voice everywhere."),
                 ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
+                .flex_wrap()
+                .gap(px(10.0))
                 .child(
                     div()
                         .id("wiz-save-activate-btn")
@@ -1295,10 +1359,30 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                 )
                 .child(
                     div()
+                        .id("wiz-fine-tune-btn")
+                        .px(px(13.0))
+                        .py(px(8.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(theme::accent_cyan()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.set_wizard_step(WizardStep::TuneNoise);
+                            cx.notify();
+                        }))
+                        .child("Fine-Tune Individual Effects (Advanced) →"),
+                )
+                .child(
+                    div()
                         .text_size(px(10.5))
                         .text_color(theme::text_dim())
                         .child(format!(
-                            "Settings stored locally at {}",
+                            "Stored at {}",
                             UserProfile::default_path()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|_| "%APPDATA%\\MagicMic\\profile.toml".to_string())
@@ -1349,15 +1433,37 @@ fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl
                 .flex_1()
                 .child(waveform_bar(app.speech_waveform.clone(), progress, 36.0)),
         )
-        .child(segmented_control(
-            "audition-tap",
-            &["Unfiltered (1)", "Before step (2)", "After step (3)"],
-            app.audition_choice.index(),
-            cx.listener(|app, idx: &usize, _, cx| {
-                app.set_audition_choice(AuditionChoice::from_index(*idx));
-                cx.notify();
-            }),
-        ))
+        .child(if app.wizard_step == WizardStep::Finish {
+            segmented_control(
+                "audition-tap-finish",
+                &["Raw Mic (1)", "Processed Voice (2)"],
+                if app.audition_choice == AuditionChoice::Unfiltered {
+                    0
+                } else {
+                    1
+                },
+                cx.listener(|app, idx: &usize, _, cx| {
+                    app.set_audition_choice(if *idx == 0 {
+                        AuditionChoice::Unfiltered
+                    } else {
+                        AuditionChoice::AfterStep
+                    });
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            segmented_control(
+                "audition-tap",
+                &["Unfiltered (1)", "Before step (2)", "After step (3)"],
+                app.audition_choice.index(),
+                cx.listener(|app, idx: &usize, _, cx| {
+                    app.set_audition_choice(AuditionChoice::from_index(*idx));
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        })
 }
 
 fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
@@ -1400,7 +1506,13 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
             div()
                 .text_size(px(10.5))
                 .text_color(theme::text_dim())
-                .child("Tip: Press keys 1 / 2 / 3 during Audition to compare stages instantly."),
+                .child(if step == WizardStep::Finish {
+                    "Tip: Press 1 / 2 to compare Raw vs Processed, or Space to play/pause."
+                } else if step.is_advanced_tune() {
+                    "Tip: Press 1 / 2 / 3 during Audition to compare stages instantly."
+                } else {
+                    ""
+                }),
         )
         .child(if step == WizardStep::Finish {
             div()
@@ -1434,7 +1546,11 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                     app.set_wizard_step(next);
                     cx.notify();
                 }))
-                .child("Next →")
+                .child(match step {
+                    WizardStep::CaptureSpeech => "Review & Apply →",
+                    WizardStep::TuneCompressor => "Done Fine-Tuning →",
+                    _ => "Next →",
+                })
         })
 }
 

@@ -8,9 +8,6 @@ use tracing::{info, warn};
 use crate::biquad::{db_to_lin, time_coeff};
 use crate::{AiAudioEnhancer, AiError, FRAME_SIZE, SAMPLE_RATE};
 
-// DeepFilterNet3 operates at 48 kHz / 480-sample hops with 1440-sample (30 ms) delay.
-const DF_DELAY_SAMPLES: usize = 1440;
-
 enum InitState {
     Uninitialized,
     Loading(JoinHandle<Result<Box<DfTract>, String>>),
@@ -79,7 +76,8 @@ impl GentleDereverbHelper {
             } else {
                 1.0
             };
-            let target_gain = (max_floor + (1.0 - max_floor) * ratio.powf(1.2 * s)).clamp(max_floor, 1.0);
+            let target_gain =
+                (max_floor + (1.0 - max_floor) * ratio.powf(1.2 * s)).clamp(max_floor, 1.0);
             let gc = if target_gain < self.gain {
                 self.gain_atk
             } else {
@@ -97,20 +95,29 @@ impl GentleDereverbHelper {
     }
 }
 
+/// Maps perceptual denoise strength (`0.0..=1.0`) to DeepFilterNet3's native
+/// STFT-domain attenuation limit in dB (zero comb-filtering or delayed echo).
+fn strength_to_atten_lim_db(strength: f32) -> f32 {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        0.0
+    } else if s >= 0.99 {
+        100.0
+    } else {
+        0.5 + s.powf(1.35) * 44.5
+    }
+}
+
 /// Real-time pure-Rust DeepFilterNet3 CPU noise suppressor with off-audio-thread
 /// initialization and zero per-frame wrapper allocations.
 pub struct DeepFilterEnhancer {
     state: InitState,
     denoise_target: f32,
-    denoise_current: f32,
+    applied_atten_db: f32,
     dereverb_strength: f32,
     // Pre-allocated ndarray buffers (shape: [1, FRAME_SIZE]) so the hot path never allocates.
     input_arr: Array2<f32>,
     output_arr: Array2<f32>,
-    // Fixed 30 ms delay line to phase-align dry signal with DeepFilterNet3's 1440-sample latency.
-    dry_delay: [f32; DF_DELAY_SAMPLES],
-    delay_pos: usize,
-    dry_aligned: [f32; FRAME_SIZE],
     dereverb: GentleDereverbHelper,
 }
 
@@ -121,13 +128,10 @@ impl DeepFilterEnhancer {
         Self {
             state: InitState::Uninitialized,
             denoise_target: 0.55,
-            denoise_current: 0.55,
+            applied_atten_db: -1.0,
             dereverb_strength: 0.30,
             input_arr: Array2::zeros((1, FRAME_SIZE)),
             output_arr: Array2::zeros((1, FRAME_SIZE)),
-            dry_delay: [0.0; DF_DELAY_SAMPLES],
-            delay_pos: 0,
-            dry_aligned: [0.0; FRAME_SIZE],
             dereverb: GentleDereverbHelper::new(SAMPLE_RATE as f32),
         }
     }
@@ -226,9 +230,6 @@ impl DeepFilterEnhancer {
     }
 
     pub fn reset(&mut self) {
-        self.dry_delay.fill(0.0);
-        self.delay_pos = 0;
-        self.dry_aligned.fill(0.0);
         self.dereverb.reset();
     }
 }
@@ -243,26 +244,37 @@ impl AiAudioEnhancer for DeepFilterEnhancer {
         false
     }
 
+    fn latency_samples(&self) -> usize {
+        if let InitState::Ready(ref model) = self.state {
+            model.delay()
+        } else {
+            0
+        }
+    }
+
     fn configure(&mut self, denoise_strength: f32, dereverb_strength: f32) -> Result<(), AiError> {
         self.denoise_target = denoise_strength.clamp(0.0, 1.0);
         self.dereverb_strength = dereverb_strength.clamp(0.0, 1.0);
+        let desired_atten_db = strength_to_atten_lim_db(self.denoise_target);
+        if let InitState::Ready(ref mut model) = self.state {
+            if (desired_atten_db - self.applied_atten_db).abs() > 0.05 {
+                model.set_atten_lim(desired_atten_db);
+                self.applied_atten_db = desired_atten_db;
+            }
+        }
         Ok(())
     }
 
     fn process_frame(&mut self, samples: &mut [f32; FRAME_SIZE]) {
         self.poll_ready();
 
-        // Keep the phase-aligned dry delay line updated continuously.
-        for i in 0..FRAME_SIZE {
-            self.dry_aligned[i] = self.dry_delay[self.delay_pos];
-            self.dry_delay[self.delay_pos] = samples[i];
-            self.delay_pos += 1;
-            if self.delay_pos >= DF_DELAY_SAMPLES {
-                self.delay_pos = 0;
-            }
-        }
-
         if let InitState::Ready(ref mut model) = self.state {
+            let desired_atten_db = strength_to_atten_lim_db(self.denoise_target);
+            if (desired_atten_db - self.applied_atten_db).abs() > 0.05 {
+                model.set_atten_lim(desired_atten_db);
+                self.applied_atten_db = desired_atten_db;
+            }
+
             if let Some(in_slice) = self.input_arr.as_slice_mut() {
                 in_slice.copy_from_slice(samples);
             }
@@ -273,19 +285,16 @@ impl AiAudioEnhancer for DeepFilterEnhancer {
 
             if run_ok {
                 if let Some(out_slice) = self.output_arr.as_slice() {
-                    let step = (self.denoise_target - self.denoise_current) / FRAME_SIZE as f32;
-                    let mut wet = self.denoise_current;
+                    // Use DeepFilterNet3's native STFT attenuation-limit output directly:
+                    // avoids any time-domain wet/dry phase mismatch or delayed echo.
                     for i in 0..FRAME_SIZE {
-                        wet = (wet + step).clamp(0.0, 1.0);
                         let raw_y = out_slice[i];
-                        let safe_y = if raw_y.is_finite() {
+                        samples[i] = if raw_y.is_finite() {
                             raw_y.clamp(-4.0, 4.0)
                         } else {
                             0.0
                         };
-                        samples[i] = self.dry_aligned[i] * (1.0 - wet) + safe_y * wet;
                     }
-                    self.denoise_current = self.denoise_target;
                 }
             }
         } else if matches!(self.state, InitState::Uninitialized) {

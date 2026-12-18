@@ -15,6 +15,43 @@ use crate::gate::NoiseGate;
 use crate::limiter::PeakLimiter;
 use crate::{FRAME_SIZE, SAMPLE_RATE};
 
+/// Maximum AI lookahead delay we align pre-AI audition taps against (2048 samples ≈ 42.6 ms).
+const MAX_AI_DELAY: usize = 2048;
+
+/// Simple zero-allocation ring buffer for sample-accurate pre-AI tap alignment.
+struct TapDelayLine {
+    buf: [f32; MAX_AI_DELAY],
+    write_pos: usize,
+}
+
+impl TapDelayLine {
+    fn new() -> Self {
+        Self {
+            buf: [0.0; MAX_AI_DELAY],
+            write_pos: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.write_pos = 0;
+    }
+
+    /// Writes `input` into the ring buffer and writes the signal delayed by `delay_samples` into `out`.
+    fn push_and_read(&mut self, input: &[f32; FRAME_SIZE], delay_samples: usize, out: &mut [f32; FRAME_SIZE]) {
+        let d = delay_samples.min(MAX_AI_DELAY - 1);
+        for i in 0..FRAME_SIZE {
+            self.buf[self.write_pos] = input[i];
+            let read_pos = (self.write_pos + MAX_AI_DELAY - d) % MAX_AI_DELAY;
+            out[i] = self.buf[read_pos];
+            self.write_pos += 1;
+            if self.write_pos >= MAX_AI_DELAY {
+                self.write_pos = 0;
+            }
+        }
+    }
+}
+
 /// Real-time 48 kHz / 480-sample voice DSP chain:
 /// `HPF -> AI -> Gate -> EQ -> DeEsser -> Compressor -> Limiter`.
 ///
@@ -31,9 +68,13 @@ pub struct VoiceChain {
     deesser: DeEsser,
     compressor: Compressor,
     limiter: PeakLimiter,
-    // Pre-allocated tap scratch buffers to avoid any hot-path allocation.
+    // Pre-allocated tap scratch & AI-latency alignment buffers (zero hot-path allocs).
     tap_buf_a: [f32; FRAME_SIZE],
     tap_buf_b: [f32; FRAME_SIZE],
+    raw_aligned: [f32; FRAME_SIZE],
+    pre_ai_aligned: [f32; FRAME_SIZE],
+    raw_delay: TapDelayLine,
+    pre_ai_delay: TapDelayLine,
     // Cached meters when master bypass is active or stage is bypassed.
     last_snapshot: MeterSnapshot,
 }
@@ -68,6 +109,10 @@ impl VoiceChain {
             limiter,
             tap_buf_a: [0.0; FRAME_SIZE],
             tap_buf_b: [0.0; FRAME_SIZE],
+            raw_aligned: [0.0; FRAME_SIZE],
+            pre_ai_aligned: [0.0; FRAME_SIZE],
+            raw_delay: TapDelayLine::new(),
+            pre_ai_delay: TapDelayLine::new(),
             last_snapshot: MeterSnapshot::default(),
         }
     }
@@ -190,7 +235,7 @@ impl VoiceChain {
         let mut gate_attenuation_db = 0.0_f32;
         let mut deesser_gr_db = 0.0_f32;
         let mut compressor_gr_db = 0.0_f32;
-        let mut active_ai = AiBackendId::Bypass;
+        let active_ai;
 
         macro_rules! tap_point {
             ($point:expr) => {
@@ -201,47 +246,91 @@ impl VoiceChain {
             };
         }
 
-        // Fast early-out: when no crossfade alt tap is needed and the requested tap has
-        // already been captured, skip downstream DSP stages completely (avoids wasting
-        // CPU running AI denoise during Unfiltered / early-stage audition playback).
-        macro_rules! maybe_early_out {
-            () => {
-                if alt_tap.is_none() && cap_a {
-                    let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                    self.last_snapshot = MeterSnapshot {
-                        input_peak_db,
-                        input_rms_db,
-                        output_peak_db: input_peak_db,
-                        output_rms_db: input_rms_db,
-                        gate_open,
-                        gate_attenuation_db,
-                        compressor_gr_db,
-                        deesser_gr_db,
-                        active_ai_backend: active_ai,
-                        frame_time_us: elapsed_us,
-                        xruns: self.last_snapshot.xruns,
-                    };
-                    return true;
-                }
-            };
+        // Keep every stage (including AI STFT state) continuously warm so switching
+        // audition taps never causes a cold-buffer glitch, and delay pre-AI taps by
+        // `ai.latency_samples()` so Raw/Pre-AI and Processed taps crossfade in phase!
+        let ai_delay = if self.params.advanced.ai.enabled {
+            self.ai.latency_samples().min(MAX_AI_DELAY - 1)
+        } else {
+            0
+        };
+
+        // Raw input tap (time-aligned to post-AI latency).
+        self.raw_delay
+            .push_and_read(frame, ai_delay, &mut self.raw_aligned);
+        Self::capture_if_match(
+            &self.raw_aligned,
+            primary_tap,
+            AuditionTap::Unfiltered,
+            &mut self.tap_buf_a,
+            &mut cap_a,
+        );
+        if let Some(alt) = alt_tap {
+            Self::capture_if_match(
+                &self.raw_aligned,
+                alt,
+                AuditionTap::Unfiltered,
+                &mut self.tap_buf_b,
+                &mut cap_b,
+            );
         }
 
-        // Raw input tap.
-        tap_point!(AuditionTap::Unfiltered);
-        maybe_early_out!();
-
         // 1. High-Pass Filter
-        tap_point!(AuditionTap::BeforeStage(StageId::Hpf));
-        maybe_early_out!();
+        Self::capture_if_match(
+            &self.raw_aligned,
+            primary_tap,
+            AuditionTap::BeforeStage(StageId::Hpf),
+            &mut self.tap_buf_a,
+            &mut cap_a,
+        );
+        if let Some(alt) = alt_tap {
+            Self::capture_if_match(
+                &self.raw_aligned,
+                alt,
+                AuditionTap::BeforeStage(StageId::Hpf),
+                &mut self.tap_buf_b,
+                &mut cap_b,
+            );
+        }
         if self.params.advanced.hpf.enabled {
             self.hpf.process_frame(frame);
         }
-        tap_point!(AuditionTap::AfterStage(StageId::Hpf));
-        maybe_early_out!();
+        self.pre_ai_delay
+            .push_and_read(frame, ai_delay, &mut self.pre_ai_aligned);
+        Self::capture_if_match(
+            &self.pre_ai_aligned,
+            primary_tap,
+            AuditionTap::AfterStage(StageId::Hpf),
+            &mut self.tap_buf_a,
+            &mut cap_a,
+        );
+        if let Some(alt) = alt_tap {
+            Self::capture_if_match(
+                &self.pre_ai_aligned,
+                alt,
+                AuditionTap::AfterStage(StageId::Hpf),
+                &mut self.tap_buf_b,
+                &mut cap_b,
+            );
+        }
 
         // 2. AI Denoise & Dereverb
-        tap_point!(AuditionTap::BeforeStage(StageId::AiEnhance));
-        maybe_early_out!();
+        Self::capture_if_match(
+            &self.pre_ai_aligned,
+            primary_tap,
+            AuditionTap::BeforeStage(StageId::AiEnhance),
+            &mut self.tap_buf_a,
+            &mut cap_a,
+        );
+        if let Some(alt) = alt_tap {
+            Self::capture_if_match(
+                &self.pre_ai_aligned,
+                alt,
+                AuditionTap::BeforeStage(StageId::AiEnhance),
+                &mut self.tap_buf_b,
+                &mut cap_b,
+            );
+        }
         active_ai = if self.params.advanced.ai.enabled {
             self.ai.process_frame(frame);
             self.ai.backend_id()
@@ -249,51 +338,41 @@ impl VoiceChain {
             AiBackendId::Bypass
         };
         tap_point!(AuditionTap::AfterStage(StageId::AiEnhance));
-        maybe_early_out!();
 
         // 3. Noise Gate
         tap_point!(AuditionTap::BeforeStage(StageId::Gate));
-        maybe_early_out!();
         if self.params.advanced.gate.enabled {
             self.gate.process_frame(frame);
             gate_open = self.gate.is_open();
             gate_attenuation_db = self.gate.attenuation_db();
         }
         tap_point!(AuditionTap::AfterStage(StageId::Gate));
-        maybe_early_out!();
 
         // 4. Parametric Voice EQ
         tap_point!(AuditionTap::BeforeStage(StageId::Eq));
-        maybe_early_out!();
         if self.params.advanced.eq.enabled {
             self.eq.process_frame(frame);
         }
         tap_point!(AuditionTap::AfterStage(StageId::Eq));
-        maybe_early_out!();
 
         // 5. De-Esser
         tap_point!(AuditionTap::BeforeStage(StageId::DeEsser));
-        maybe_early_out!();
         if self.params.advanced.deesser.enabled {
             self.deesser.process_frame(frame);
             deesser_gr_db = self.deesser.gr_db();
         }
         tap_point!(AuditionTap::AfterStage(StageId::DeEsser));
-        maybe_early_out!();
 
         // 6. Compressor
         tap_point!(AuditionTap::BeforeStage(StageId::Compressor));
-        maybe_early_out!();
         if self.params.advanced.compressor.enabled {
             self.compressor.process_frame(frame);
             compressor_gr_db = self.compressor.gr_db();
         }
         tap_point!(AuditionTap::AfterStage(StageId::Compressor));
-        maybe_early_out!();
 
         // 7. Brickwall Peak Limiter
         tap_point!(AuditionTap::BeforeStage(StageId::Limiter));
-        maybe_early_out!();
         if self.params.advanced.limiter.enabled {
             self.limiter.process_frame(frame);
         }
@@ -359,5 +438,7 @@ impl VoiceChain {
         self.deesser.reset();
         self.compressor.reset();
         self.limiter.reset();
+        self.raw_delay.reset();
+        self.pre_ai_delay.reset();
     }
 }

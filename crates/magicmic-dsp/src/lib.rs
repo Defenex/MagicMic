@@ -364,5 +364,30 @@ mod tests {
                 assert!(s.abs() <= 4.0, "DeepFilterNet3 emitted unbounded sample: {s}");
             }
         }
+        assert!(
+            df.latency_samples() > 0,
+            "DeepFilterNet3 must report its delay for tap alignment"
+        );
+
+        // Verify native STFT attenuation-limit control at 50% strength produces no delayed echo
+        // (zero secondary pulse ~1440 samples after a short burst).
+        let mut df_echo = DeepFilterEnhancer::new_blocking().unwrap();
+        df_echo.configure(0.5, 0.0).unwrap();
+        let mut burst = frame;
+        df_echo.process_frame(&mut burst);
+        let mut max_late_tail = 0.0_f32;
+        for frame_idx in 1..12 {
+            let mut z = [0.0_f32; FRAME_SIZE];
+            df_echo.process_frame(&mut z);
+            if frame_idx >= 6 {
+                for &s in &z {
+                    max_late_tail = max_late_tail.max(s.abs());
+                }
+            }
+        }
+        assert!(
+            max_late_tail < 0.02,
+            "Unexpected delayed echo tail after burst: {max_late_tail:.4}"
+        );
     }
 }

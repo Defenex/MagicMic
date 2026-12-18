@@ -248,8 +248,6 @@ pub struct NvidiaMaxineEnhancer {
     handle: NvAfxHandle,
     effect_kind: MaxineEffectKind,
     target_intensity: f32,
-    current_wet: f32,
-    target_wet: f32,
     dry_buf: [f32; FRAME_SIZE],
     wet_buf: [f32; FRAME_SIZE],
 }
@@ -301,8 +299,6 @@ impl NvidiaMaxineEnhancer {
             handle,
             effect_kind: kind,
             target_intensity: intensity,
-            current_wet: intensity,
-            target_wet: intensity,
             dry_buf: [0.0; FRAME_SIZE],
             wet_buf: [0.0; FRAME_SIZE],
         })
@@ -415,7 +411,6 @@ impl AiAudioEnhancer for NvidiaMaxineEnhancer {
         let dereverb = dereverb_strength.clamp(0.0, 1.0);
         let desired_kind = MaxineEffectKind::from_strengths(denoise, dereverb);
         let intensity = denoise.max(dereverb);
-        self.target_wet = intensity;
 
         if desired_kind != self.effect_kind {
             // Recreate the graph when switching between denoiser / dereverb / combined.
@@ -442,12 +437,11 @@ impl AiAudioEnhancer for NvidiaMaxineEnhancer {
     }
 
     fn process_frame(&mut self, samples: &mut [f32; FRAME_SIZE]) {
-        self.dry_buf.copy_from_slice(samples);
-
-        if self.target_wet <= 0.001 && self.current_wet <= 0.001 {
+        if self.target_intensity <= 0.001 {
             return;
         }
 
+        self.dry_buf.copy_from_slice(samples);
         let in_ptr: *const f32 = self.dry_buf.as_ptr();
         let mut out_ptr: *mut f32 = self.wet_buf.as_mut_ptr();
         let status = unsafe {
@@ -465,16 +459,13 @@ impl AiAudioEnhancer for NvidiaMaxineEnhancer {
             return;
         }
 
-        // Smooth per-sample wet/dry blend to avoid zipper noise on slider drags.
-        let step = (self.target_wet - self.current_wet) / FRAME_SIZE as f32;
-        let mut wet = self.current_wet;
+        // Do NOT blend time-domain dry_buf with Maxine output: Maxine already applies
+        // NVAFX_PARAM_INTENSITY_RATIO internally with phase alignment. Mixing 0 ms dry
+        // with delayed wet causes a faint slapback echo!
         for i in 0..FRAME_SIZE {
-            wet = (wet + step).clamp(0.0, 1.0);
             let w = self.wet_buf[i];
-            let safe_w = if w.is_finite() { w.clamp(-4.0, 4.0) } else { 0.0 };
-            samples[i] = self.dry_buf[i] * (1.0 - wet) + safe_w * wet;
+            samples[i] = if w.is_finite() { w.clamp(-4.0, 4.0) } else { 0.0 };
         }
-        self.current_wet = self.target_wet;
     }
 }
 

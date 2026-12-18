@@ -212,15 +212,20 @@ fn handle_key_down(app: &mut MagicMicApp, event: &KeyDownEvent, cx: &mut Context
         }
     }
 
-    // Audition A/B/C hotkeys: 1, 2, 3
+    // Audition A/B/C hotkeys: 1 / 2 / 3 (on Finish, 1 = Raw, 2 or 3 = Processed)
     if app.screen == AppScreen::Wizard && app.wizard_step.has_audition_bar() {
+        let on_finish = app.wizard_step == WizardStep::Finish;
         match key {
             "1" => {
                 app.set_audition_choice(AuditionChoice::Unfiltered);
                 cx.notify();
             }
             "2" => {
-                app.set_audition_choice(AuditionChoice::BeforeStep);
+                app.set_audition_choice(if on_finish {
+                    AuditionChoice::AfterStep
+                } else {
+                    AuditionChoice::BeforeStep
+                });
                 cx.notify();
             }
             "3" => {

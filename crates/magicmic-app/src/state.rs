@@ -61,7 +61,8 @@ impl WizardStep {
             WizardStep::CaptureGain => WizardStep::CaptureSilence,
             WizardStep::CaptureSilence => WizardStep::CaptureTyping,
             WizardStep::CaptureTyping => WizardStep::CaptureSpeech,
-            WizardStep::CaptureSpeech => WizardStep::TuneNoise,
+            // Streamlined main flow jumps straight from Step 2d to Review & Apply.
+            WizardStep::CaptureSpeech => WizardStep::Finish,
             WizardStep::TuneNoise => WizardStep::TuneGate,
             WizardStep::TuneGate => WizardStep::TuneEqDeEsser,
             WizardStep::TuneEqDeEsser => WizardStep::TuneCompressor,
@@ -77,15 +78,25 @@ impl WizardStep {
             WizardStep::CaptureSilence => WizardStep::CaptureGain,
             WizardStep::CaptureTyping => WizardStep::CaptureSilence,
             WizardStep::CaptureSpeech => WizardStep::CaptureTyping,
-            WizardStep::TuneNoise => WizardStep::CaptureSpeech,
+            WizardStep::TuneNoise => WizardStep::Finish,
             WizardStep::TuneGate => WizardStep::TuneNoise,
             WizardStep::TuneEqDeEsser => WizardStep::TuneGate,
             WizardStep::TuneCompressor => WizardStep::TuneEqDeEsser,
-            WizardStep::Finish => WizardStep::TuneCompressor,
+            WizardStep::Finish => WizardStep::CaptureSpeech,
         }
     }
 
-    /// Maps fine-grained wizard sub-steps onto the 7-segment progress stepper.
+    pub fn is_advanced_tune(self) -> bool {
+        matches!(
+            self,
+            WizardStep::TuneNoise
+                | WizardStep::TuneGate
+                | WizardStep::TuneEqDeEsser
+                | WizardStep::TuneCompressor
+        )
+    }
+
+    /// Maps main wizard steps onto the clean 3-step progress stepper.
     pub fn stepper_index(self) -> usize {
         match self {
             WizardStep::Hardware => 0,
@@ -93,11 +104,22 @@ impl WizardStep {
             | WizardStep::CaptureSilence
             | WizardStep::CaptureTyping
             | WizardStep::CaptureSpeech => 1,
-            WizardStep::TuneNoise => 2,
-            WizardStep::TuneGate => 3,
-            WizardStep::TuneEqDeEsser => 4,
-            WizardStep::TuneCompressor => 5,
-            WizardStep::Finish => 6,
+            WizardStep::Finish
+            | WizardStep::TuneNoise
+            | WizardStep::TuneGate
+            | WizardStep::TuneEqDeEsser
+            | WizardStep::TuneCompressor => 2,
+        }
+    }
+
+    /// Sub-step index when inside the optional Advanced Fine-Tune flow.
+    pub fn advanced_tune_index(self) -> Option<usize> {
+        match self {
+            WizardStep::TuneNoise => Some(0),
+            WizardStep::TuneGate => Some(1),
+            WizardStep::TuneEqDeEsser => Some(2),
+            WizardStep::TuneCompressor => Some(3),
+            _ => None,
         }
     }
 
@@ -119,11 +141,11 @@ impl WizardStep {
             WizardStep::CaptureSilence => "2b. Room Silence Capture (4s)",
             WizardStep::CaptureTyping => "2c. Keyboard Typing Test",
             WizardStep::CaptureSpeech => "2d. Speech Phrase Capture",
-            WizardStep::TuneNoise => "3. Noise & Room Echo",
-            WizardStep::TuneGate => "4. Noise Gate",
-            WizardStep::TuneEqDeEsser => "5. Voice EQ & De-Esser",
-            WizardStep::TuneCompressor => "6. Compressor & Limiter",
-            WizardStep::Finish => "Finish — Apply Setup",
+            WizardStep::Finish => "3. Review & Apply",
+            WizardStep::TuneNoise => "Advanced: Noise & Room Echo",
+            WizardStep::TuneGate => "Advanced: Noise Gate",
+            WizardStep::TuneEqDeEsser => "Advanced: Voice EQ & De-Esser",
+            WizardStep::TuneCompressor => "Advanced: Compressor & Limiter",
         }
     }
 }
@@ -1296,33 +1318,50 @@ mod tests {
 
     #[test]
     fn wizard_step_navigation_covers_all_steps_cleanly() {
+        // Default streamlined flow jumps straight from Step 2d to Review & Apply.
         let mut s = WizardStep::Hardware;
-        let expected = [
+        let main_flow = [
             WizardStep::Hardware,
             WizardStep::CaptureGain,
             WizardStep::CaptureSilence,
             WizardStep::CaptureTyping,
             WizardStep::CaptureSpeech,
+            WizardStep::Finish,
+        ];
+        for e in main_flow {
+            assert_eq!(s, e);
+            s = s.next();
+        }
+        assert_eq!(s, WizardStep::Finish);
+        assert_eq!(WizardStep::Finish.prev(), WizardStep::CaptureSpeech);
+        assert_eq!(WizardStep::Hardware.prev(), WizardStep::Hardware);
+        assert_eq!(WizardStep::Hardware.stepper_index(), 0);
+        assert_eq!(WizardStep::CaptureGain.stepper_index(), 1);
+        assert_eq!(WizardStep::CaptureSilence.stepper_index(), 1);
+        assert_eq!(WizardStep::CaptureTyping.stepper_index(), 1);
+        assert_eq!(WizardStep::CaptureSpeech.stepper_index(), 1);
+        assert_eq!(WizardStep::Finish.stepper_index(), 2);
+
+        // Optional Advanced Fine-Tune loop starts at TuneNoise and returns to Finish.
+        let mut t = WizardStep::TuneNoise;
+        let adv_flow = [
             WizardStep::TuneNoise,
             WizardStep::TuneGate,
             WizardStep::TuneEqDeEsser,
             WizardStep::TuneCompressor,
             WizardStep::Finish,
         ];
-        for e in expected {
-            assert_eq!(s, e);
-            s = s.next();
+        for e in adv_flow {
+            assert_eq!(t, e);
+            t = t.next();
         }
-        assert_eq!(s, WizardStep::Finish);
-
-        assert_eq!(WizardStep::Finish.prev(), WizardStep::TuneCompressor);
-        assert_eq!(WizardStep::Hardware.prev(), WizardStep::Hardware);
-        assert_eq!(WizardStep::CaptureGain.stepper_index(), 1);
-        assert_eq!(WizardStep::CaptureSilence.stepper_index(), 1);
-        assert_eq!(WizardStep::CaptureTyping.stepper_index(), 1);
-        assert_eq!(WizardStep::CaptureSpeech.stepper_index(), 1);
+        assert_eq!(WizardStep::TuneNoise.prev(), WizardStep::Finish);
+        assert!(WizardStep::TuneNoise.is_advanced_tune());
+        assert!(!WizardStep::Finish.is_advanced_tune());
+        assert_eq!(WizardStep::TuneEqDeEsser.advanced_tune_index(), Some(2));
         assert!(!WizardStep::Hardware.has_audition_bar());
         assert!(WizardStep::TuneEqDeEsser.has_audition_bar());
+        assert!(WizardStep::Finish.has_audition_bar());
     }
 
     #[test]

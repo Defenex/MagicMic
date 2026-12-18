@@ -21,6 +21,10 @@ pub enum AiError {
 pub trait AiAudioEnhancer: Send {
     fn backend_id(&self) -> AiBackendId;
     fn supports_dereverb(&self) -> bool;
+    /// Algorithmic processing delay in samples (used to time-align Raw/Pre-AI audition taps).
+    fn latency_samples(&self) -> usize {
+        0
+    }
     fn configure(&mut self, denoise_strength: f32, dereverb_strength: f32) -> Result<(), AiError>;
     fn process_frame(&mut self, samples: &mut [f32; FRAME_SIZE]);
 }

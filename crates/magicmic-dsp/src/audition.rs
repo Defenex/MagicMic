@@ -45,11 +45,16 @@ impl AuditionPlayer {
 
     pub fn set_tap(&mut self, tap: AuditionTap) {
         if tap != self.tap {
-            // Queue a 10 ms equal-power crossfade starting from the previous tap.
-            // If multiple rapid switches happen before the next frame, preserve the
-            // originally heard tap so there is no jump.
-            if self.pending_crossfade_from.is_none() {
-                self.pending_crossfade_from = Some(self.tap);
+            if self.playing {
+                // Queue a 10 ms equal-power crossfade starting from the previous tap.
+                // If multiple rapid switches happen before the next frame, preserve the
+                // originally heard tap so there is no jump.
+                if self.pending_crossfade_from.is_none() {
+                    self.pending_crossfade_from = Some(self.tap);
+                }
+            } else {
+                // Avoid crossfading from a stale unheard tap when starting fresh.
+                self.pending_crossfade_from = None;
             }
             self.tap = tap;
         }
