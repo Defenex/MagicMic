@@ -1,0 +1,13 @@
+[package]
+name = "magicmic-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+magicmic-core = { workspace = true }
+arc-swap = { workspace = true }
+libloading = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+deep-filter-rt = { workspace = true }

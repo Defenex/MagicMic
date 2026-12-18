@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/magicmic-core",
+    "crates/magicmic-dsp",
+    "crates/magicmic-calibration",
+    "crates/magicmic-audio",
+    "crates/magicmic-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Workspace crates
+magicmic-core = { path = "crates/magicmic-core" }
+magicmic-dsp = { path = "crates/magicmic-dsp" }
+magicmic-calibration = { path = "crates/magicmic-calibration" }
+magicmic-audio = { path = "crates/magicmic-audio" }
+
+# Core / serialization / utilities
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "6"
+thiserror = "2"
+crossbeam-channel = "0.5"
+arc-swap = "1.9.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# DSP & AI
+rtrb = "0.4.1"
+rustfft = "6.4.1"
+rubato = "5.1.1"
+libloading = "0.9.1"
+deep-filter-rt = "0.2.0"
+
+# Windows Audio
+wasapi = "0.28.0"
+
+# UI & Tray
+gpui = "=0.3.0"
+gpui-component = "1.0.0"
+tray-icon = { version = "0.28.0", default-features = false }
+
+[profile.dev.package.magicmic-dsp]
+opt-level = 3
+
+[profile.dev.package.deep-filter-rt]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

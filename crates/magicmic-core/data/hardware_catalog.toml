@@ -1,0 +1,766 @@
+# MagicMic built-in microphone and archetype baseline catalog.
+# eq_gains_db maps to [LowShelf 120Hz, MudCut 280Hz, Body 900Hz, Presence 3.5kHz, Air 10kHz].
+
+[[archetypes]]
+id = "DynamicXlr"
+label = "Dynamic Microphone"
+description = "Best for XLR/USB dynamic mics (broadcast, stage) that reject room noise well and love gentle presence boost."
+hpf_hz = 80.0
+eq_gains_db = [0.5, -2.0, 0.0, 2.0, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.30
+comp_evenness = 0.50
+
+[[archetypes]]
+id = "Condenser"
+label = "Condenser Microphone"
+description = "Sensitive studio or USB condenser mics that capture rich detail along with room echo and sibilance."
+hpf_hz = 90.0
+eq_gains_db = [-0.5, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[archetypes]]
+id = "Headset"
+label = "Headset / Boom Mic"
+description = "Close-talk gaming or office headsets; benefits from fuller warmth and softer high-end harshness."
+hpf_hz = 100.0
+eq_gains_db = [2.0, -1.0, 0.5, 0.5, -1.0]
+denoise = 0.60
+dereverb = 0.20
+gate_open_db = -40.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[archetypes]]
+id = "LaptopWebcam"
+label = "Laptop / Webcam Mic"
+description = "Far-field built-in mics with high room noise and thin tone; uses stronger AI cleanup and warmth."
+hpf_hz = 115.0
+eq_gains_db = [2.5, -2.0, 1.0, 1.5, 0.0]
+denoise = 0.80
+dereverb = 0.60
+gate_open_db = -36.0
+deess_amount = 0.30
+comp_evenness = 0.60
+
+# --- Dynamic XLR (12) ---
+[[mics]]
+id = "shure-sm7b"
+name = "Shure SM7B"
+brand = "Shure"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["sm7b"]
+low_sensitivity = true
+hpf_hz = 75.0
+eq_gains_db = [0.0, -2.5, 0.5, 2.5, 2.0]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -45.0
+deess_amount = 0.25
+comp_evenness = 0.55
+note = "Very low output dynamic mic; keep preamp gain healthy or use a Cloudlifter/FetHead."
+
+[[mics]]
+id = "shure-sm7db"
+name = "Shure SM7dB"
+brand = "Shure"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["sm7db"]
+low_sensitivity = false
+hpf_hz = 75.0
+eq_gains_db = [0.0, -2.5, 0.5, 2.5, 2.0]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -45.0
+deess_amount = 0.25
+comp_evenness = 0.55
+note = "Built-in active preamp eliminates the need for an external inline booster."
+
+[[mics]]
+id = "shure-sm58"
+name = "Shure SM58"
+brand = "Shure"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["sm58"]
+low_sensitivity = true
+hpf_hz = 85.0
+eq_gains_db = [0.5, -2.0, -0.5, 1.5, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.30
+comp_evenness = 0.50
+note = "Classic dynamic mic; gentle 280 Hz cut clears close-talk boominess."
+
+[[mics]]
+id = "shure-mv7-xlr"
+name = "Shure MV7 (XLR)"
+brand = "Shure"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = []
+low_sensitivity = true
+hpf_hz = 80.0
+eq_gains_db = [0.5, -2.0, 0.0, 1.5, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "rode-podmic"
+name = "Rode PodMic"
+brand = "Rode"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["podmic"]
+low_sensitivity = true
+hpf_hz = 80.0
+eq_gains_db = [1.5, -1.5, -0.5, 1.5, 1.0]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.30
+comp_evenness = 0.55
+note = "PodMic is gain-hungry and mid-forward; slight warmth shelf balances broadcast tone."
+
+[[mics]]
+id = "rode-procaster"
+name = "Rode Procaster"
+brand = "Rode"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["procaster"]
+low_sensitivity = true
+hpf_hz = 80.0
+eq_gains_db = [1.0, -2.0, 0.0, 2.0, 1.5]
+denoise = 0.45
+dereverb = 0.20
+gate_open_db = -45.0
+deess_amount = 0.25
+comp_evenness = 0.55
+
+[[mics]]
+id = "ev-re20"
+name = "Electro-Voice RE20"
+brand = "Electro-Voice"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["re20"]
+low_sensitivity = true
+hpf_hz = 70.0
+eq_gains_db = [0.5, -1.0, 0.0, 1.5, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -45.0
+deess_amount = 0.30
+comp_evenness = 0.50
+
+[[mics]]
+id = "fifine-k688"
+name = "Fifine K688"
+brand = "Fifine"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["k688"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [1.0, -2.0, 0.0, 1.5, 1.0]
+denoise = 0.50
+dereverb = 0.30
+gate_open_db = -43.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "samson-q2u"
+name = "Samson Q2U"
+brand = "Samson"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["q2u"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [1.0, -1.5, 0.0, 1.5, 0.5]
+denoise = 0.50
+dereverb = 0.30
+gate_open_db = -42.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "at-2040"
+name = "Audio-Technica AT2040"
+brand = "Audio-Technica"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["at2040"]
+low_sensitivity = true
+hpf_hz = 80.0
+eq_gains_db = [0.0, -2.0, 0.0, 2.0, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.25
+comp_evenness = 0.50
+
+[[mics]]
+id = "beyer-m70-pro-x"
+name = "Beyerdynamic M70 Pro X"
+brand = "Beyerdynamic"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["m70"]
+low_sensitivity = true
+hpf_hz = 80.0
+eq_gains_db = [0.5, -2.0, 0.0, 1.5, 1.0]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.30
+comp_evenness = 0.50
+
+[[mics]]
+id = "sennheiser-e835"
+name = "Sennheiser e835"
+brand = "Sennheiser"
+category = "DynamicXlr"
+archetype = "DynamicXlr"
+match_tokens = ["e835"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.5, -1.5, 0.0, 1.0, 0.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+# --- Condenser XLR (7) ---
+[[mics]]
+id = "at-2020"
+name = "Audio-Technica AT2020"
+brand = "Audio-Technica"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["at2020"]
+low_sensitivity = false
+hpf_hz = 90.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -1.0]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+note = "Bright condenser; gentle de-essing keeps 'S' sounds smooth."
+
+[[mics]]
+id = "at-2035"
+name = "Audio-Technica AT2035"
+brand = "Audio-Technica"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["at2035"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.40
+comp_evenness = 0.45
+
+[[mics]]
+id = "rode-nt1"
+name = "Rode NT1 (5th Gen / Signature)"
+brand = "Rode"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["rode nt1", "nt1 5th"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.55
+dereverb = 0.45
+gate_open_db = -41.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "lewitt-lct-440"
+name = "Lewitt LCT 440 Pure"
+brand = "Lewitt"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["lct 440", "lct440"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.5, -1.5, 0.0, 0.0, -1.5]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.50
+comp_evenness = 0.45
+
+[[mics]]
+id = "aston-origin"
+name = "Aston Origin"
+brand = "Aston"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["aston origin"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [-0.5, -2.0, 0.0, 1.0, 0.0]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.40
+comp_evenness = 0.45
+
+[[mics]]
+id = "mxl-990"
+name = "MXL 990"
+brand = "MXL"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["mxl 990", "mxl990"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.5, -1.5, 0.0, 0.0, -1.5]
+denoise = 0.65
+dereverb = 0.45
+gate_open_db = -39.0
+deess_amount = 0.50
+comp_evenness = 0.45
+
+[[mics]]
+id = "akg-p120"
+name = "AKG P120"
+brand = "AKG"
+category = "CondenserXlr"
+archetype = "Condenser"
+match_tokens = ["p120"]
+low_sensitivity = false
+hpf_hz = 90.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.40
+comp_evenness = 0.45
+
+# --- USB Microphones (15) ---
+[[mics]]
+id = "blue-yeti"
+name = "Blue Yeti"
+brand = "Logitech / Blue"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["yeti stereo", "blue yeti", "yeti classic"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [-0.5, -2.0, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -39.0
+deess_amount = 0.45
+comp_evenness = 0.45
+note = "Use Cardioid pattern and keep the Yeti within 6-8 inches to reduce desk echo."
+
+[[mics]]
+id = "blue-yeti-x"
+name = "Blue Yeti X"
+brand = "Logitech / Blue"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["yeti x"]
+low_sensitivity = false
+hpf_hz = 90.0
+eq_gains_db = [-0.5, -2.0, 0.0, 1.0, 0.0]
+denoise = 0.65
+dereverb = 0.45
+gate_open_db = -39.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "blue-yeti-nano"
+name = "Blue Yeti Nano"
+brand = "Logitech / Blue"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["yeti nano"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.0, -2.0, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -39.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "hyperx-quadcast"
+name = "HyperX QuadCast"
+brand = "HyperX"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["quadcast"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.0, -2.0, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -39.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "hyperx-quadcast-s"
+name = "HyperX QuadCast S"
+brand = "HyperX"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["quadcast s"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.0, -2.0, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -39.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "hyperx-solocast"
+name = "HyperX SoloCast"
+brand = "HyperX"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["solocast"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [0.0, -1.5, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -38.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "elgato-wave-3"
+name = "Elgato Wave:3"
+brand = "Elgato"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["wave:3", "wave 3", "elgato wave"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.5, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.40
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "elgato-wave-1"
+name = "Elgato Wave:1"
+brand = "Elgato"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["wave:1", "wave 1"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.5, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.40
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "shure-mv7-usb"
+name = "Shure MV7 (USB)"
+brand = "Shure"
+category = "Usb"
+archetype = "DynamicXlr"
+match_tokens = ["shure mv7", "mv7"]
+low_sensitivity = false
+hpf_hz = 80.0
+eq_gains_db = [0.5, -2.0, 0.0, 1.5, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "fifine-k669"
+name = "Fifine K669"
+brand = "Fifine"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["k669", "fifine microphone"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [0.5, -1.5, 0.0, 0.5, -1.0]
+denoise = 0.65
+dereverb = 0.50
+gate_open_db = -38.0
+deess_amount = 0.45
+comp_evenness = 0.50
+
+[[mics]]
+id = "fifine-am8"
+name = "Fifine AM8"
+brand = "Fifine"
+category = "Usb"
+archetype = "DynamicXlr"
+match_tokens = ["am8"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [1.0, -2.0, 0.0, 1.5, 1.0]
+denoise = 0.50
+dereverb = 0.30
+gate_open_db = -43.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "razer-seiren-mini"
+name = "Razer Seiren Mini"
+brand = "Razer"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["seiren mini"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.5, -1.5, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.45
+gate_open_db = -39.0
+deess_amount = 0.40
+comp_evenness = 0.50
+
+[[mics]]
+id = "razer-seiren-v3"
+name = "Razer Seiren V3"
+brand = "Razer"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["seiren v3", "seiren"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [0.5, -1.5, 0.0, 1.0, -0.5]
+denoise = 0.65
+dereverb = 0.45
+gate_open_db = -39.0
+deess_amount = 0.40
+comp_evenness = 0.50
+
+[[mics]]
+id = "rode-nt-usb-plus"
+name = "Rode NT-USB+"
+brand = "Rode"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["nt-usb"]
+low_sensitivity = false
+hpf_hz = 85.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -0.5]
+denoise = 0.60
+dereverb = 0.40
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+[[mics]]
+id = "samson-q9u"
+name = "Samson Q9U"
+brand = "Samson"
+category = "Usb"
+archetype = "DynamicXlr"
+match_tokens = ["q9u"]
+low_sensitivity = false
+hpf_hz = 80.0
+eq_gains_db = [0.5, -2.0, 0.0, 1.5, 1.5]
+denoise = 0.45
+dereverb = 0.25
+gate_open_db = -44.0
+deess_amount = 0.30
+comp_evenness = 0.50
+
+[[mics]]
+id = "at-2020-usb-x"
+name = "Audio-Technica AT2020USB-X"
+brand = "Audio-Technica"
+category = "Usb"
+archetype = "Condenser"
+match_tokens = ["at2020usb"]
+low_sensitivity = false
+hpf_hz = 90.0
+eq_gains_db = [0.0, -1.5, 0.0, 0.5, -1.0]
+denoise = 0.60
+dereverb = 0.45
+gate_open_db = -40.0
+deess_amount = 0.45
+comp_evenness = 0.45
+
+# --- Headsets & Boom Mics (7) ---
+[[mics]]
+id = "modmic-usb"
+name = "Antlion ModMic USB / Uni"
+brand = "Antlion"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["modmic"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [1.5, -1.0, 0.5, 1.0, -0.5]
+denoise = 0.55
+dereverb = 0.20
+gate_open_db = -41.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+[[mics]]
+id = "hyperx-cloud-2-3"
+name = "HyperX Cloud II / III"
+brand = "HyperX"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["cloud ii", "cloud iii", "hyperx cloud"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [2.0, -1.0, 0.5, 1.0, -0.5]
+denoise = 0.60
+dereverb = 0.20
+gate_open_db = -40.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[mics]]
+id = "steelseries-arctis-nova"
+name = "SteelSeries Arctis Nova"
+brand = "SteelSeries"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["arctis nova", "arctis"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [2.0, -1.0, 0.5, 1.0, -0.5]
+denoise = 0.60
+dereverb = 0.20
+gate_open_db = -40.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[mics]]
+id = "logitech-g-pro-x"
+name = "Logitech G Pro X"
+brand = "Logitech"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["g pro x", "pro x wireless"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [2.0, -1.0, 0.5, 0.5, -1.0]
+denoise = 0.60
+dereverb = 0.20
+gate_open_db = -40.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[mics]]
+id = "astro-a40-a50"
+name = "Astro A40 / A50"
+brand = "Astro"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["astro a40", "astro a50", "astro mixamp"]
+low_sensitivity = false
+hpf_hz = 100.0
+eq_gains_db = [1.5, -1.5, 0.5, 1.0, -0.5]
+denoise = 0.60
+dereverb = 0.20
+gate_open_db = -40.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[mics]]
+id = "corsair-hs80"
+name = "Corsair HS80"
+brand = "Corsair"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["hs80"]
+low_sensitivity = false
+hpf_hz = 95.0
+eq_gains_db = [1.5, -1.0, 0.0, 0.5, -0.5]
+denoise = 0.55
+dereverb = 0.20
+gate_open_db = -41.0
+deess_amount = 0.35
+comp_evenness = 0.55
+
+[[mics]]
+id = "beyer-mmx-300"
+name = "Beyerdynamic MMX 300"
+brand = "Beyerdynamic"
+category = "Headset"
+archetype = "Headset"
+match_tokens = ["mmx 300", "mmx300"]
+low_sensitivity = false
+hpf_hz = 90.0
+eq_gains_db = [1.0, -1.0, 0.0, 0.5, -0.5]
+denoise = 0.55
+dereverb = 0.20
+gate_open_db = -41.0
+deess_amount = 0.35
+comp_evenness = 0.50
+
+# --- Built-in & Webcam (2) ---
+[[mics]]
+id = "generic-laptop-mic"
+name = "Built-in Laptop Microphone"
+brand = "Generic"
+category = "LaptopWebcam"
+archetype = "LaptopWebcam"
+match_tokens = ["realtek", "internal mic", "microphone array", "intel smart sound"]
+low_sensitivity = false
+hpf_hz = 120.0
+eq_gains_db = [2.5, -2.0, 1.0, 1.5, 0.0]
+denoise = 0.80
+dereverb = 0.60
+gate_open_db = -36.0
+deess_amount = 0.30
+comp_evenness = 0.60
+note = "Built-in mics pick up keyboard & fan noise easily; higher AI denoise helps significantly."
+
+[[mics]]
+id = "logitech-webcam"
+name = "Logitech C920 / Brio Webcam"
+brand = "Logitech"
+category = "LaptopWebcam"
+archetype = "LaptopWebcam"
+match_tokens = ["c920", "c922", "brio", "hd pro webcam"]
+low_sensitivity = false
+hpf_hz = 115.0
+eq_gains_db = [2.5, -2.0, 1.0, 1.5, 0.0]
+denoise = 0.80
+dereverb = 0.60
+gate_open_db = -36.0
+deess_amount = 0.30
+comp_evenness = 0.60

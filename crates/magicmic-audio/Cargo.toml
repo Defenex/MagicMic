@@ -1,0 +1,16 @@
+[package]
+name = "magicmic-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+magicmic-core = { workspace = true }
+magicmic-dsp = { workspace = true }
+wasapi = { workspace = true }
+rtrb = { workspace = true }
+rubato = { workspace = true }
+crossbeam-channel = { workspace = true }
+arc-swap = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

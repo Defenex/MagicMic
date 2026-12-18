@@ -1,0 +1,116 @@
+use crate::catalog::HardwareSelection;
+use crate::params::{AiBackendPreference, ChainParams};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("could not resolve application config directory")]
+    NoConfigDir,
+    #[error("io error accessing profile: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse profile TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("failed to serialize profile TOML: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+/// Active persisted MagicMic configuration (`%APPDATA%\MagicMic\profile.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserProfile {
+    pub profile_name: String,
+    pub input_device_id: Option<String>,
+    pub input_device_name: Option<String>,
+    pub output_device_id: Option<String>,
+    pub output_device_name: Option<String>,
+    pub monitor_device_id: Option<String>,
+    pub monitor_device_name: Option<String>,
+    pub hardware: HardwareSelection,
+    pub chain: ChainParams,
+    pub ai_preference: AiBackendPreference,
+    pub start_with_windows: bool,
+    pub calibration_completed: bool,
+}
+
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self {
+            profile_name: "Default".to_string(),
+            input_device_id: None,
+            input_device_name: None,
+            output_device_id: None,
+            output_device_name: None,
+            monitor_device_id: None,
+            monitor_device_name: None,
+            hardware: HardwareSelection::default(),
+            chain: ChainParams::default(),
+            ai_preference: AiBackendPreference::Auto,
+            start_with_windows: false,
+            calibration_completed: false,
+        }
+    }
+}
+
+impl UserProfile {
+    pub fn default_path() -> Result<PathBuf, ProfileError> {
+        let dirs = ProjectDirs::from("com", "MagicMic", "MagicMic")
+            .ok_or(ProfileError::NoConfigDir)?;
+        Ok(dirs.config_dir().join("profile.toml"))
+    }
+
+    pub fn load() -> Result<Self, ProfileError> {
+        let path = Self::default_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::load_from(&path)
+    }
+
+    pub fn save(&self) -> Result<(), ProfileError> {
+        let path = Self::default_path()?;
+        self.save_to(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, ProfileError> {
+        let text = fs::read_to_string(path)?;
+        let mut profile: UserProfile = toml::from_str(&text)?;
+        profile.chain.simple.clamp();
+        Ok(profile)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), ProfileError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_round_trips_toml() {
+        let mut profile = UserProfile::default();
+        profile.input_device_name = Some("Elgato Wave:3".into());
+        profile.hardware.mic_id = Some("elgato-wave-3".into());
+        profile.calibration_completed = true;
+        profile.chain.simple.denoise_strength = 0.72;
+        profile.chain.apply_simple_controls();
+
+        let dir = std::env::temp_dir().join(format!("magicmic_profile_test_{}", std::process::id()));
+        let path = dir.join("profile.toml");
+        profile.save_to(&path).expect("save should succeed");
+        let loaded = UserProfile::load_from(&path).expect("load should succeed");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded, profile);
+    }
+}
