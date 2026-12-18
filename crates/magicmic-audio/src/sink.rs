@@ -316,9 +316,17 @@ pub(crate) fn run_wasapi_render_loop(
             continue;
         }
 
-        // Pull all currently queued 48 kHz mono samples and resample into staging.
-        loop {
-            let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull);
+        // Pull only enough 48 kHz mono samples to keep staging comfortably ahead of `avail`
+        // so the upstream `rtrb` ring buffers naturally without ballooning staging.
+        let target_staging = avail + 480;
+        while resampled_staging.len() < target_staging {
+            let want = target_staging
+                .saturating_sub(resampled_staging.len())
+                .min(mono_pull.len());
+            if want == 0 {
+                break;
+            }
+            let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
             if popped.is_empty() {
                 break;
             }
@@ -346,8 +354,8 @@ pub(crate) fn run_wasapi_render_loop(
             frame_mono.resize(avail, 0.0);
         }
 
-        // Keep staging bounded if clock drift causes slow buildup.
-        let max_staging = (device_rate as usize / 10).max(avail * 4);
+        // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).
+        let max_staging = (device_rate as usize / 5).max(avail * 6);
         if resampled_staging.len() > max_staging {
             let drop_n = resampled_staging.len() - max_staging / 2;
             resampled_staging.drain(..drop_n);

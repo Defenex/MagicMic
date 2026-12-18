@@ -415,11 +415,16 @@ mod tests {
         let (handle, mut cap_prod, _out_cons, mut mon_cons, join) =
             engine::start_headless_for_test(ChainParams::default());
 
-        // Distinct non-zero buffer so every frame is verifiable.
-        let phrase = vec![0.25_f32; FRAME_SIZE * 20];
+        // Uniquely indexed ramp buffer so we can assert exact sample order & zero drops.
+        let total_samples = FRAME_SIZE * 40;
+        let phrase: Vec<f32> = (0..total_samples)
+            .map(|i| (i as f32) / (total_samples as f32))
+            .collect();
         handle
             .commands
-            .send(EngineCommand::SetAuditionBuffer(Some(Arc::new(phrase))))
+            .send(EngineCommand::SetAuditionBuffer(Some(Arc::new(
+                phrase.clone(),
+            ))))
             .unwrap();
         handle
             .commands
@@ -430,24 +435,45 @@ mod tests {
             .send(EngineCommand::SetAuditionPlaying(true))
             .unwrap();
 
-        // Blast 12 capture frames quickly (~120 ms worth of mic input) in ~35 ms wall time.
-        // If audition were double-clocked from capture frames, monitor would receive >= 12 frames.
-        // With single-clock pacing, monitor should only emit ~3-6 frames over 45 ms.
-        let mic_burst = sine_wave(220.0, SAMPLE_RATE, FRAME_SIZE * 12, 0.1);
-        let _ = cap_prod.push_partial_slice(&mic_burst);
-        std::thread::sleep(Duration::from_millis(45));
+        // Simulate eager WASAPI render draining monitor ring to 0 every 2 ms while
+        // blasting capture packets continuously over 150 ms.
+        let mic_burst = sine_wave(220.0, SAMPLE_RATE, FRAME_SIZE * 3, 0.1);
+        let mut received = Vec::new();
+        let mut scratch = vec![0.0_f32; FRAME_SIZE * 8];
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(150) {
+            let _ = cap_prod.push_partial_slice(&mic_burst);
+            let (popped, _) = mon_cons.pop_partial_slice(&mut scratch);
+            if !popped.is_empty() {
+                received.extend_from_slice(popped);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
 
         handle
             .commands
             .send(EngineCommand::SetAuditionPlaying(false))
             .unwrap();
-        let mut mon_buf = vec![0.0_f32; FRAME_SIZE * 20];
-        let (mon_popped, _) = mon_cons.pop_partial_slice(&mut mon_buf);
-        let emitted_frames = mon_popped.len() / FRAME_SIZE;
+        std::thread::sleep(Duration::from_millis(10));
+        let (tail, _) = mon_cons.pop_partial_slice(&mut scratch);
+        if !tail.is_empty() {
+            received.extend_from_slice(tail);
+        }
+
+        let emitted_frames = received.len() / FRAME_SIZE;
         assert!(
-            emitted_frames >= 2 && emitted_frames <= 8,
-            "expected ~4-5 wall-clocked frames over 45ms, got {emitted_frames} (double-clocking?)"
+            (12..=22).contains(&emitted_frames),
+            "expected ~15-18 frames (1x realtime + 2-frame pre-roll) over 150ms, got {emitted_frames}"
         );
+        // Verify exact sample-for-sample order after the initial 1-frame tap crossfade
+        // (AuditionPlayer defaults to AfterStage(Limiter) and crossfades smoothly into Unfiltered).
+        for (idx, &sample) in received.iter().enumerate().skip(FRAME_SIZE) {
+            assert!(
+                (sample - phrase[idx % total_samples]).abs() < 1e-6,
+                "sample mismatch at {idx}: got {sample}, expected {}",
+                phrase[idx % total_samples]
+            );
+        }
 
         handle.commands.send(EngineCommand::Shutdown).unwrap();
         join.join().unwrap();

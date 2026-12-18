@@ -20,8 +20,6 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
 const CAPTURE_BUFFER_HNS: i64 = 200_000;
 /// Ring buffer capacity between capture/DSP/render threads (~500 ms at 48 kHz).
 const AUDIO_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 2;
-/// Target audition buffer fill (60 ms at 48 kHz) when hardware-clocked by WASAPI render.
-const AUDITION_TARGET_BUFFER: usize = FRAME_SIZE * 6;
 /// Timeout waiting on WASAPI capture events so stop/rebind stays responsive.
 const CAPTURE_EVENT_WAIT_MS: u32 = 50;
 /// Hard cap on in-memory capture recording buffer (60 seconds at 48 kHz).
@@ -113,7 +111,6 @@ impl Drop for WorkerHandle {
 
 struct OutputRoute {
     producer: Option<rtrb::Producer<f32>>,
-    capacity: usize,
     null_fallback: NullSink,
     worker: Option<WorkerHandle>,
 }
@@ -122,17 +119,9 @@ impl OutputRoute {
     fn null() -> Self {
         Self {
             producer: None,
-            capacity: 0,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         }
-    }
-
-    fn buffered_samples(&self) -> usize {
-        self.producer
-            .as_ref()
-            .map(|p| self.capacity.saturating_sub(p.slots()))
-            .unwrap_or(0)
     }
 
     fn write_frame(&mut self, samples: &[f32], meters: &SharedMeters) {
@@ -212,7 +201,6 @@ fn spawn_render_route(
 
     OutputRoute {
         producer: Some(producer),
-        capacity: AUDIO_RING_CAPACITY,
         null_fallback: NullSink::new(SAMPLE_RATE),
         worker: Some(WorkerHandle { stop, join }),
     }
@@ -507,41 +495,27 @@ fn run_engine_worker(mut ctx: EngineContext) {
             }
         }
 
-        // 4. Single-clocked AuditionPlayer feed.
-        // When a real WASAPI monitor stream is active, top up smoothly to ~60 ms cushion
-        // so the hardware render clock paces playback cleanly with zero drift or underruns.
-        // In headless/NullSink mode, pace strictly via a single 10 ms wall-clock timer.
+        // 4. Single-clocked AuditionPlayer feed strictly at 1x realtime (10 ms/frame).
+        // Never gate on `rtrb` fill alone because the WASAPI render thread drains it into
+        // its internal staging buffer; strict wall-clock pacing guarantees exact 1x speed.
         if audition_playing {
-            let hw_monitor_clocked = ctx.monitor_route.producer.is_some()
-                && ctx.reporter.monitor_active.load(Ordering::Acquire);
-
-            if hw_monitor_clocked {
-                let mut pushed = 0;
-                while ctx.monitor_route.buffered_samples() < AUDITION_TARGET_BUFFER && pushed < 8 {
-                    audition.set_tap(audition_tap);
-                    audition.next_frame(&mut audition_frame);
-                    ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
-                    pushed += 1;
-                }
-                next_audition_tick = Instant::now() + Duration::from_millis(5);
-            } else {
-                let now = Instant::now();
-                let mut pushed = 0;
-                while now >= next_audition_tick && pushed < 2 {
-                    audition.set_tap(audition_tap);
-                    audition.next_frame(&mut audition_frame);
-                    ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
-                    next_audition_tick += FRAME_DURATION;
-                    if next_audition_tick < now {
-                        next_audition_tick = now + FRAME_DURATION;
-                    }
-                    pushed += 1;
-                }
+            let now = Instant::now();
+            let mut pushed = 0;
+            while now >= next_audition_tick && pushed < 4 {
+                audition.set_tap(audition_tap);
+                audition.next_frame(&mut audition_frame);
+                ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
+                next_audition_tick += FRAME_DURATION;
+                pushed += 1;
+            }
+            // If the thread was ever stalled > 60 ms, resync cleanly instead of bursting.
+            if now.saturating_duration_since(next_audition_tick) > Duration::from_millis(60) {
+                next_audition_tick = now;
             }
 
             let wait = next_audition_tick
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(5));
+                .min(Duration::from_millis(4));
             match ctx.cmd_rx.recv_timeout(wait) {
                 Ok(cmd) => {
                     if !handle_single_cmd(
@@ -680,7 +654,10 @@ fn handle_single_cmd(
             *audition_playing = playing;
             audition.set_playing(playing);
             if playing {
-                *next_audition_tick = Instant::now();
+                // Pre-roll 2 frames (20 ms) so WASAPI playback starts without an initial underrun.
+                *next_audition_tick = Instant::now()
+                    .checked_sub(Duration::from_millis(20))
+                    .unwrap_or_else(Instant::now);
             }
         }
         EngineCommand::SetAuditionTap(tap) => {
@@ -795,13 +772,11 @@ pub(crate) fn start_headless_for_test(
         capture_worker: None,
         output_route: OutputRoute {
             producer: Some(out_prod),
-            capacity: AUDIO_RING_CAPACITY,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },
         monitor_route: OutputRoute {
             producer: Some(mon_prod),
-            capacity: AUDIO_RING_CAPACITY,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },
