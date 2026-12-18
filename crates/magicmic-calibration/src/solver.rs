@@ -1,4 +1,6 @@
-use crate::{CalibrationInsight, CalibrationResult, EqTastePair, SilenceReport, SpeechReport};
+use crate::{
+    CalibrationInsight, CalibrationResult, EqTastePair, SilenceReport, SpeechReport, TypingReport,
+};
 use magicmic_core::{ChainParams, StageId};
 
 #[inline]
@@ -15,6 +17,17 @@ fn sanitize(x: f32, fallback: f32) -> f32 {
 pub fn calibrate_chain(
     baseline: &ChainParams,
     silence: &SilenceReport,
+    speech: &SpeechReport,
+) -> CalibrationResult {
+    calibrate_chain_with_typing(baseline, silence, None, speech)
+}
+
+/// Same as `calibrate_chain`, optionally factoring in a measured keyboard-typing capture
+/// so the noise gate and AI denoiser keep keystroke clicks out between sentences.
+pub fn calibrate_chain_with_typing(
+    baseline: &ChainParams,
+    silence: &SilenceReport,
+    typing: Option<&TypingReport>,
     speech: &SpeechReport,
 ) -> CalibrationResult {
     let mut params = baseline.clone();
@@ -66,26 +79,25 @@ pub fn calibrate_chain(
     params.advanced.hpf.cutoff_hz = hpf_cutoff;
     params.advanced.hpf.order = hpf_order;
 
-    let hpf_headline = if hum_ratio >= 0.15 {
-        format!("Cut mains hum at {hpf_cutoff:.0} Hz")
-    } else if hpf_cutoff > base_cutoff + 5.0 {
-        format!("Raised rumble filter to {hpf_cutoff:.0} Hz")
-    } else {
-        format!("Clean low-end filter at {hpf_cutoff:.0} Hz")
-    };
+    let hpf_slope = if hpf_order == 4 { 24 } else { 12 };
+    let hpf_headline = format!("High-Pass set to {hpf_cutoff:.0} Hz ({hpf_slope} dB/oct)");
     let hpf_detail = if hum_ratio >= 0.15 {
         format!(
-            "Detected {:.0}% low-frequency AC hum energy. Steep 24 dB/oct roll-off removes hum without thinning vocal warmth.",
-            hum_ratio * 100.0
+            "Measured {:.0}% AC hum and {:.0}% sub-100 Hz rumble during room silence — applied steep roll-off to remove hum without thinning your voice.",
+            hum_ratio * 100.0,
+            rumble_ratio * 100.0
         )
     } else if hpf_cutoff > base_cutoff + 5.0 {
         format!(
-            "Detected {:.0}% sub-100 Hz rumble. Raised the high-pass cutoff to clear desk thumps and air-conditioning noise.",
+            "Measured {:.0}% sub-100 Hz rumble in room silence — raised cutoff from {base_cutoff:.0} Hz to clear desk thumps and AC rumble.",
             rumble_ratio * 100.0
         )
     } else {
-        "Room rumble is already well controlled; keeping the natural vocal high-pass cutoff."
-            .to_string()
+        format!(
+            "Measured only {:.0}% sub-100 Hz rumble and {:.0}% AC hum — kept the {base_cutoff:.0} Hz mic baseline cutoff.",
+            rumble_ratio * 100.0,
+            hum_ratio * 100.0
+        )
     };
     insights.push(CalibrationInsight {
         stage: StageId::Hpf,
@@ -100,43 +112,68 @@ pub fn calibrate_chain(
     let noise_audibility = ((noise_floor_db + 64.0) / 24.0).clamp(0.0, 1.0);
     let hiss_boost = ((hiss_ratio - 0.18) * 0.6).clamp(0.0, 0.25) * noise_audibility;
     let hum_boost = ((hum_ratio - 0.15) * 0.35).clamp(0.0, 0.15) * noise_audibility;
-    let denoise_strength = (0.15 + snr_factor * 0.65 + hiss_boost + hum_boost).clamp(0.12, 0.95);
+    let mut denoise_strength = (0.15 + snr_factor * 0.65 + hiss_boost + hum_boost).clamp(0.12, 0.95);
     let dereverb_strength = (0.12 + snr_factor * 0.28).clamp(0.10, 0.50);
-
-    params.advanced.ai.enabled = true;
-    params.simple.denoise_strength = denoise_strength;
-    params.simple.dereverb_strength = dereverb_strength;
-
-    let ai_headline = if snr_db >= 44.0 && hiss_ratio < 0.20 {
-        "Light AI cleanup for a quiet room".to_string()
-    } else if denoise_strength >= 0.72 {
-        "Strong AI noise reduction engaged".to_string()
-    } else {
-        "Balanced AI denoise & echo trim".to_string()
-    };
-    let ai_detail = format!(
-        "Measured {snr_db:.0} dB SNR (hiss {:.0}%). Set denoise to {:.0}% and dereverb to {:.0}% to keep speech natural.",
-        hiss_ratio * 100.0,
-        denoise_strength * 100.0,
-        dereverb_strength * 100.0
-    );
-    insights.push(CalibrationInsight {
-        stage: StageId::AiEnhance,
-        headline: ai_headline,
-        detail: ai_detail,
-    });
 
     // 3. Noise Gate (hysteresis of 5.0 dB via ChainParams::apply_simple_controls with neutral 0.5 sensitivity)
     let est_post_denoise_floor_db = noise_floor_db - denoise_strength * 8.0;
     let floor_margin_db = est_post_denoise_floor_db + 7.0;
     let quiet_speech_limit_db = p10_quiet_db - 2.0;
 
-    let gate_open_db = if floor_margin_db < quiet_speech_limit_db {
+    let mut gate_open_db = if floor_margin_db < quiet_speech_limit_db {
         floor_margin_db + (quiet_speech_limit_db - floor_margin_db) * 0.35
     } else {
         quiet_speech_limit_db
     }
     .clamp(-64.0, -24.0);
+
+    let mut typing_overlap_boost = false;
+    let mut typing_note = String::new();
+    if let Some(t) = typing {
+        let click_db = sanitize(t.p95_click_db, -120.0);
+        if t.duration_secs >= 0.3 && click_db > noise_floor_db + 3.0 {
+            let typing_clear_db = click_db + 2.5;
+            if typing_clear_db > quiet_speech_limit_db {
+                // Keystrokes nearly overlap quiet speech: lift gate right up to the safe
+                // speech limit and boost AI denoise to suppress transient clicks.
+                gate_open_db = quiet_speech_limit_db.clamp(-64.0, -22.0);
+                denoise_strength = (denoise_strength + 0.12).clamp(0.12, 0.95);
+                typing_overlap_boost = true;
+                typing_note = format!(
+                    " and keyboard clicks {click_db:.1} dB (close to soft speech — boosted AI denoise +12%)"
+                );
+            } else {
+                gate_open_db = gate_open_db.max(typing_clear_db).clamp(-64.0, -22.0);
+                typing_note = format!(" and keyboard clicks {click_db:.1} dB");
+            }
+        }
+    }
+
+    params.advanced.ai.enabled = true;
+    params.simple.denoise_strength = denoise_strength;
+    params.simple.dereverb_strength = dereverb_strength;
+
+    let ai_headline = format!(
+        "AI Denoise set to {:.0}% · Room Echo {:.0}%",
+        denoise_strength * 100.0,
+        dereverb_strength * 100.0
+    );
+    let ai_detail = if typing_overlap_boost {
+        format!(
+            "Measured room floor {noise_floor_db:.1} dB, {snr_db:.0} dB SNR (hiss {:.0}%). Bumped denoise to help reject loud keystroke clicks near soft speech.",
+            hiss_ratio * 100.0
+        )
+    } else {
+        format!(
+            "Measured room floor {noise_floor_db:.1} dB and {snr_db:.0} dB SNR (hiss {:.0}%) to balance noise removal with natural voice tone.",
+            hiss_ratio * 100.0
+        )
+    };
+    insights.push(CalibrationInsight {
+        stage: StageId::AiEnhance,
+        headline: ai_headline,
+        detail: ai_detail,
+    });
 
     params.advanced.gate.enabled = true;
     params.gate_baseline_open_db = gate_open_db;
@@ -145,9 +182,9 @@ pub fn calibrate_chain(
 
     insights.push(CalibrationInsight {
         stage: StageId::Gate,
-        headline: format!("Gate set at {gate_open_db:.1} dB"),
+        headline: format!("Gate set to {gate_open_db:.1} dB open / {gate_close_db:.1} dB close"),
         detail: format!(
-            "Opens at {gate_open_db:.1} dB and closes at {gate_close_db:.1} dB (5 dB hysteresis) — comfortably above the post-denoise floor and below soft syllables ({p10_quiet_db:.1} dBFS)."
+            "Measured room floor {noise_floor_db:.1} dB{typing_note}, quietest speech {p10_quiet_db:.1} dB (5 dB hysteresis keeps soft word tails smooth)."
         ),
     });
 
@@ -204,18 +241,13 @@ pub fn calibrate_chain(
         ],
     };
 
-    let eq_headline = if mud_cut_applied >= 1.5 {
-        format!("Tamed low-mid mud ({:.1} dB at 280 Hz)", -mud_cut_applied)
-    } else if presence_adj >= 1.0 {
-        "Added gentle presence & air".to_string()
-    } else if presence_adj <= -1.0 {
-        "Smoothed bright top end".to_string()
-    } else {
-        "Polished balanced voice tone".to_string()
-    };
+    let eq_headline = format!(
+        "EQ set: Mud {:+.1} dB · Presence {:+.1} dB · Air {:+.1} dB",
+        eq[1], eq[3], eq[4]
+    );
     let eq_detail = format!(
-        "Low-mid boominess ratio {:.2}, spectral tilt {tilt_db:+.1} dB. Balanced 280 Hz mud ({:+.1} dB), 3.5 kHz presence ({:+.1} dB), and 10 kHz air ({:+.1} dB).",
-        boominess, eq[1], eq[3], eq[4]
+        "Measured boominess ratio {boominess:.2} and spectral tilt {tilt_db:+.1} dB from your speech sample (mud cut {:.1} dB applied).",
+        mud_cut_applied
     );
     insights.push(CalibrationInsight {
         stage: StageId::Eq,
@@ -232,15 +264,12 @@ pub fn calibrate_chain(
 
     let deess_thresh_db = (-12.0 - deess_amount * 22.0).clamp(-40.0, -6.0);
     let deess_max_cut_db = (2.0 + deess_amount * 10.0).clamp(0.0, 14.0);
-    let deess_headline = if sibilance >= 0.45 {
-        "Active de-essing for crisp 'S' sounds".to_string()
-    } else if sibilance >= 0.22 {
-        "Gentle sibilance smoothing".to_string()
-    } else {
-        "Light protective de-esser".to_string()
-    };
+    let deess_headline = format!(
+        "De-Esser set to {:.0}% (threshold {deess_thresh_db:.1} dB, max -{deess_max_cut_db:.1} dB)",
+        deess_amount * 100.0
+    );
     let deess_detail = format!(
-        "90th-percentile 5–8 kHz sibilance ratio {sibilance:.2}. Threshold at {deess_thresh_db:.1} dB with up to {deess_max_cut_db:.1} dB dynamic cut."
+        "Measured 90th-percentile 5–8 kHz sibilance ratio {sibilance:.2} across your 'S' sounds."
     );
     insights.push(CalibrationInsight {
         stage: StageId::DeEsser,
@@ -267,9 +296,9 @@ pub fn calibrate_chain(
     let est_peak_gr_db = peak_overshoot * (1.0 - 1.0 / eff_ratio);
     let est_post_comp_peak_db = p95_loud_db - est_peak_gr_db;
 
-    // Target -16 dBFS active RMS while keeping 95th-percentile peaks under the -1.0 dBFS limiter ceiling.
-    let makeup_for_target = -16.0 - est_post_comp_rms_db;
-    let max_safe_makeup = -1.0 - est_post_comp_peak_db;
+    // Target -20 dBFS active RMS (comfortable Discord/call level) while keeping 95th-percentile peaks under -1.5 dBFS.
+    let makeup_for_target = -20.0 - est_post_comp_rms_db;
+    let max_safe_makeup = -1.5 - est_post_comp_peak_db;
     let desired_makeup_db = makeup_for_target.min(max_safe_makeup).clamp(-6.0, 14.0);
     let output_gain_db = (desired_makeup_db - comp_evenness * 5.0).clamp(-12.0, 12.0);
 
@@ -284,13 +313,13 @@ pub fn calibrate_chain(
     insights.push(CalibrationInsight {
         stage: StageId::Compressor,
         headline: format!(
-            "Even broadcast level ({:.1}:1 compression)",
-            params.advanced.compressor.ratio
-        ),
-        detail: format!(
-            "Dynamic range {dynamic_range_db:.1} dB. Threshold {:.1} dB with {:+.1} dB auto makeup targeting -16 dBFS RMS safely below the -1.0 dBFS limiter.",
+            "Compressor set to {:.1}:1 @ {:.1} dB ({:+.1} dB makeup)",
+            params.advanced.compressor.ratio,
             params.advanced.compressor.threshold_db,
             params.advanced.compressor.makeup_gain_db
+        ),
+        detail: format!(
+            "Measured {active_rms_db:.1} dB average speech ({dynamic_range_db:.1} dB dynamic range) → targeting comfortable -20 dBFS Discord/call level below the -1.0 dB limiter."
         ),
     });
 

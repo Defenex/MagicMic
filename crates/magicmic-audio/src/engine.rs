@@ -7,7 +7,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use magicmic_core::{AuditionTap, ChainParams, SharedMeters};
+use magicmic_core::{AiBackendId, AuditionTap, ChainParams, MaxineStatus, SharedMeters};
 use magicmic_dsp::{AuditionPlayer, VoiceChain, FRAME_SIZE, SAMPLE_RATE};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,10 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
 
 /// Shared-mode WASAPI capture buffer duration (20 ms in 100 ns units).
 const CAPTURE_BUFFER_HNS: i64 = 200_000;
-/// Ring buffer capacity between capture/DSP/render threads (~200 ms at 48 kHz).
-const AUDIO_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 5;
+/// Ring buffer capacity between capture/DSP/render threads (~500 ms at 48 kHz).
+const AUDIO_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 2;
+/// Target audition buffer fill (60 ms at 48 kHz) when hardware-clocked by WASAPI render.
+const AUDITION_TARGET_BUFFER: usize = FRAME_SIZE * 6;
 /// Timeout waiting on WASAPI capture events so stop/rebind stays responsive.
 const CAPTURE_EVENT_WAIT_MS: u32 = 50;
 /// Hard cap on in-memory capture recording buffer (60 seconds at 48 kHz).
@@ -76,6 +78,17 @@ impl StatusReporter {
             self.target.store(Arc::new(guard.clone()));
         }
     }
+
+    fn set_ai_status(&self, active: AiBackendId, maxine: MaxineStatus) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_ai_backend = active;
+            guard.maxine_status = maxine;
+            guard.input_active = self.input_active.load(Ordering::Acquire);
+            guard.output_active = self.output_active.load(Ordering::Acquire);
+            guard.monitor_active = self.monitor_active.load(Ordering::Acquire);
+            self.target.store(Arc::new(guard.clone()));
+        }
+    }
 }
 
 struct WorkerHandle {
@@ -100,6 +113,7 @@ impl Drop for WorkerHandle {
 
 struct OutputRoute {
     producer: Option<rtrb::Producer<f32>>,
+    capacity: usize,
     null_fallback: NullSink,
     worker: Option<WorkerHandle>,
 }
@@ -108,9 +122,17 @@ impl OutputRoute {
     fn null() -> Self {
         Self {
             producer: None,
+            capacity: 0,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         }
+    }
+
+    fn buffered_samples(&self) -> usize {
+        self.producer
+            .as_ref()
+            .map(|p| self.capacity.saturating_sub(p.slots()))
+            .unwrap_or(0)
     }
 
     fn write_frame(&mut self, samples: &[f32], meters: &SharedMeters) {
@@ -153,15 +175,16 @@ fn spawn_capture_worker(
 fn spawn_render_route(
     name: &'static str,
     device_id: Option<String>,
+    allow_default: bool,
     active_flag: Arc<AtomicBool>,
     meters: Arc<SharedMeters>,
     reporter: StatusReporter,
 ) -> OutputRoute {
-    let Some(id) = device_id else {
+    if device_id.is_none() && !allow_default {
         active_flag.store(false, Ordering::Release);
         reporter.publish();
         return OutputRoute::null();
-    };
+    }
 
     let (producer, consumer) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
@@ -182,13 +205,14 @@ fn spawn_render_route(
     let join = thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            run_wasapi_render_loop(Some(id), consumer, callbacks, None);
+            run_wasapi_render_loop(device_id, consumer, callbacks, None);
             reporter.publish();
         })
         .ok();
 
     OutputRoute {
         producer: Some(producer),
+        capacity: AUDIO_RING_CAPACITY,
         null_fallback: NullSink::new(SAMPLE_RATE),
         worker: Some(WorkerHandle { stop, join }),
     }
@@ -401,6 +425,8 @@ fn run_engine_worker(mut ctx: EngineContext) {
     let initial_params = ctx.params.load().as_ref().clone();
 
     let mut chain = VoiceChain::new(initial_params.clone(), Some(Arc::clone(&ctx.meters)));
+    ctx.reporter
+        .set_ai_status(chain.active_ai_backend(), chain.maxine_status().clone());
     let mut audition = AuditionPlayer::new(initial_params);
     audition.set_looping(true);
 
@@ -449,9 +475,15 @@ fn run_engine_worker(mut ctx: EngineContext) {
             let p = loaded.as_ref().clone();
             chain.update_params(p.clone());
             audition.update_params(p);
+            ctx.reporter
+                .set_ai_status(chain.active_ai_backend(), chain.maxine_status().clone());
         }
 
         // 3. Process available 480-sample (10 ms) capture frames.
+        // Note: NEVER clock `audition.next_frame()` from mic capture packets — that caused
+        // double-clocking/underruns and garbled/robotic audition playback!
+        let output_active = ctx.reporter.output_active.load(Ordering::Acquire);
+        let run_live_chain = !audition_playing || output_active;
         let mut processed_any = false;
         while ctx.capture_rx.slots() >= FRAME_SIZE {
             let (popped, _rem) = ctx.capture_rx.pop_partial_slice(&mut frame);
@@ -466,34 +498,47 @@ fn run_engine_worker(mut ctx: EngineContext) {
                 captured_samples.extend_from_slice(&frame);
             }
 
-            chain.process_frame(&mut frame);
-            ctx.output_route.write_frame(&frame, &ctx.meters);
-
-            if audition_playing {
-                audition.set_tap(audition_tap);
-                audition.next_frame(&mut audition_frame);
-                ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
-            } else if live_monitor {
-                ctx.monitor_route.write_frame(&frame, &ctx.meters);
-            }
-        }
-
-        if processed_any {
-            continue;
-        }
-
-        // 4. Keep AuditionPlayer ticking at real-time 10 ms cadence even with no mic.
-        if audition_playing {
-            let now = Instant::now();
-            if now >= next_audition_tick {
-                audition.set_tap(audition_tap);
-                audition.next_frame(&mut audition_frame);
-                ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
-                next_audition_tick += FRAME_DURATION;
-                if next_audition_tick < now {
-                    next_audition_tick = now + FRAME_DURATION;
+            if run_live_chain {
+                chain.process_frame(&mut frame);
+                ctx.output_route.write_frame(&frame, &ctx.meters);
+                if live_monitor && !audition_playing {
+                    ctx.monitor_route.write_frame(&frame, &ctx.meters);
                 }
             }
+        }
+
+        // 4. Single-clocked AuditionPlayer feed.
+        // When a real WASAPI monitor stream is active, top up smoothly to ~60 ms cushion
+        // so the hardware render clock paces playback cleanly with zero drift or underruns.
+        // In headless/NullSink mode, pace strictly via a single 10 ms wall-clock timer.
+        if audition_playing {
+            let hw_monitor_clocked = ctx.monitor_route.producer.is_some()
+                && ctx.reporter.monitor_active.load(Ordering::Acquire);
+
+            if hw_monitor_clocked {
+                let mut pushed = 0;
+                while ctx.monitor_route.buffered_samples() < AUDITION_TARGET_BUFFER && pushed < 8 {
+                    audition.set_tap(audition_tap);
+                    audition.next_frame(&mut audition_frame);
+                    ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
+                    pushed += 1;
+                }
+                next_audition_tick = Instant::now() + Duration::from_millis(5);
+            } else {
+                let now = Instant::now();
+                let mut pushed = 0;
+                while now >= next_audition_tick && pushed < 2 {
+                    audition.set_tap(audition_tap);
+                    audition.next_frame(&mut audition_frame);
+                    ctx.monitor_route.write_frame(&audition_frame, &ctx.meters);
+                    next_audition_tick += FRAME_DURATION;
+                    if next_audition_tick < now {
+                        next_audition_tick = now + FRAME_DURATION;
+                    }
+                    pushed += 1;
+                }
+            }
+
             let wait = next_audition_tick
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(5));
@@ -517,6 +562,9 @@ fn run_engine_worker(mut ctx: EngineContext) {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
+            if processed_any {
+                continue;
+            }
             // Wait gently for commands or incoming capture frames (low idle CPU).
             match ctx.cmd_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(cmd) => {
@@ -583,6 +631,7 @@ fn handle_single_cmd(
                 ctx.output_route = spawn_render_route(
                     "magicmic-output",
                     id,
+                    false,
                     active,
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
@@ -596,6 +645,7 @@ fn handle_single_cmd(
                 ctx.monitor_route = spawn_render_route(
                     "magicmic-monitor",
                     id,
+                    true,
                     active,
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
@@ -606,7 +656,9 @@ fn handle_single_cmd(
         EngineCommand::SetCaptureMode(mode) => {
             if matches!(
                 mode,
-                CaptureMode::RecordingSilence | CaptureMode::RecordingSpeech
+                CaptureMode::RecordingSilence
+                    | CaptureMode::RecordingTyping
+                    | CaptureMode::RecordingSpeech
             ) {
                 captured_samples.clear();
             }
@@ -670,6 +722,7 @@ pub(crate) fn start_engine(
     let output_route = spawn_render_route(
         "magicmic-output",
         output_device_id,
+        false,
         Arc::clone(&reporter.output_active),
         Arc::clone(&meters),
         reporter.clone(),
@@ -678,6 +731,7 @@ pub(crate) fn start_engine(
     let monitor_route = spawn_render_route(
         "magicmic-monitor",
         monitor_device_id,
+        true,
         Arc::clone(&reporter.monitor_active),
         Arc::clone(&meters),
         reporter.clone(),
@@ -741,11 +795,13 @@ pub(crate) fn start_headless_for_test(
         capture_worker: None,
         output_route: OutputRoute {
             producer: Some(out_prod),
+            capacity: AUDIO_RING_CAPACITY,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },
         monitor_route: OutputRoute {
             producer: Some(mon_prod),
+            capacity: AUDIO_RING_CAPACITY,
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },

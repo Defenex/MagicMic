@@ -4,13 +4,19 @@ use serde::{Deserialize, Serialize};
 mod analyzer;
 mod solver;
 
-pub use analyzer::{analyze_gain_check, analyze_silence, analyze_speech};
-pub use solver::calibrate_chain;
+pub use analyzer::{analyze_gain_check, analyze_silence, analyze_speech, analyze_typing};
+pub use solver::{calibrate_chain, calibrate_chain_with_typing};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 
 pub const CALIBRATION_PHRASE: &str =
     "She sells crisp studio podcasts with smooth, bright voices and punchy bass, while quiet pauses stay completely clean.";
+
+pub const TYPING_PROMPTS: [&str; 3] = [
+    "Quick call check: clacking keys stay quiet while my voice cuts through.",
+    "Typing fast in Discord should never trigger my mic between callouts!",
+    "Mechanical switches click loudly, yet this noise gate keeps chat calm.",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GainStatus {
@@ -35,6 +41,14 @@ pub struct SilenceReport {
     pub hum_ratio: f32,
     pub rumble_ratio: f32,
     pub hiss_ratio: f32,
+    pub duration_secs: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypingReport {
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub p95_click_db: f32,
     pub duration_secs: f32,
 }
 
@@ -359,29 +373,35 @@ mod tests {
     fn fixture_5_gain_check_clipping_optimal_and_quiet() {
         let n = SAMPLE_RATE as usize;
 
-        // Clipping: peak >= -1.0 dBFS (0.95 linear ≈ -0.45 dBFS)
+        // Clipping / too hot: peak >= -1.5 dBFS (0.98 linear ≈ -0.18 dBFS)
         let clip_buf = sine(440.0, 0.98, n, SAMPLE_RATE);
         let clip_rep = analyze_gain_check(&clip_buf);
         assert_eq!(clip_rep.status, GainStatus::Clipping);
-        assert!(clip_rep.peak_db >= -1.0);
+        assert!(clip_rep.peak_db >= -1.5);
         assert!(clip_rep.suggested_delta_db < 0.0);
         assert!(clip_rep.peak_db + clip_rep.suggested_delta_db <= -3.0 + 1e-3);
 
-        // Optimal: RMS around -18 dBFS (peak ≈ -15 dBFS)
-        let opt_amp = db_to_lin(-18.0) * 2.0_f32.sqrt();
+        // Optimal (VoIP/Discord-friendly target -24 dBFS RMS)
+        let opt_amp = db_to_lin(-24.0) * 2.0_f32.sqrt();
         let opt_buf = sine(440.0, opt_amp, n, SAMPLE_RATE);
         let opt_rep = analyze_gain_check(&opt_buf);
         assert_eq!(opt_rep.status, GainStatus::Optimal);
-        assert!((-19.0..=-17.0).contains(&opt_rep.rms_db));
-        assert!(opt_rep.peak_db < -1.0);
+        assert!((-25.0..=-23.0).contains(&opt_rep.rms_db));
+        assert!(opt_rep.peak_db < -1.5);
         assert!(opt_rep.suggested_delta_db.abs() < 1.0);
 
-        // Too quiet: RMS around -36 dBFS
-        let quiet_amp = db_to_lin(-36.0) * 2.0_f32.sqrt();
+        // A comfortable -30 dBFS call level is also Optimal now.
+        let comfy_amp = db_to_lin(-30.0) * 2.0_f32.sqrt();
+        let comfy_buf = sine(440.0, comfy_amp, n, SAMPLE_RATE);
+        let comfy_rep = analyze_gain_check(&comfy_buf);
+        assert_eq!(comfy_rep.status, GainStatus::Optimal);
+
+        // Too quiet: RMS around -42 dBFS
+        let quiet_amp = db_to_lin(-42.0) * 2.0_f32.sqrt();
         let quiet_buf = sine(440.0, quiet_amp, n, SAMPLE_RATE);
         let quiet_rep = analyze_gain_check(&quiet_buf);
         assert_eq!(quiet_rep.status, GainStatus::TooQuiet);
-        assert!(quiet_rep.rms_db < -28.0);
+        assert!(quiet_rep.rms_db < -36.0);
         assert!(quiet_rep.suggested_delta_db > 10.0);
         assert!(quiet_rep.peak_db + quiet_rep.suggested_delta_db <= -3.0 + 1e-3);
     }
@@ -487,5 +507,53 @@ mod tests {
             est_out_peak <= -1.0 + 1e-2,
             "estimated output peak {est_out_peak:.2} dBFS exceeds -1.0 ceiling"
         );
+    }
+
+    #[test]
+    fn typing_test_raises_gate_above_key_clicks_safely() {
+        let silence = SilenceReport {
+            rms_db: -60.0,
+            peak_db: -54.0,
+            hum_ratio: 0.01,
+            rumble_ratio: 0.01,
+            hiss_ratio: 0.02,
+            duration_secs: 4.0,
+        };
+        let speech = SpeechReport {
+            active_rms_db: -22.0,
+            p10_quiet_db: -30.0,
+            p95_loud_db: -10.0,
+            snr_db: 38.0,
+            boominess_ratio: 0.9,
+            spectral_tilt_db: -14.0,
+            sibilance_ratio: 0.15,
+            duration_secs: 5.0,
+        };
+
+        // Synthesize 2 seconds of -60 dB floor with periodic -40 dBFS mechanical clicks.
+        let n = 2 * SAMPLE_RATE as usize;
+        let mut typing_buf = vec![db_to_lin(-60.0); n];
+        for start in (0..n).step_by(4800) {
+            for k in 0..480 {
+                if start + k < n {
+                    typing_buf[start + k] = db_to_lin(-40.0) * (2.0 * PI * 1800.0 * k as f32 / SAMPLE_RATE as f32).sin();
+                }
+            }
+        }
+        let typing = analyze_typing(&typing_buf, &silence);
+        assert!(typing.p95_click_db > -44.0 && typing.p95_click_db < -36.0);
+
+        let baseline = ChainParams::default();
+        let no_typing = calibrate_chain(&baseline, &silence, &speech);
+        let with_typing = calibrate_chain_with_typing(&baseline, &silence, Some(&typing), &speech);
+        assert_params_finite(&with_typing.params);
+        assert!(
+            with_typing.params.gate_baseline_open_db > no_typing.params.gate_baseline_open_db + 3.0,
+            "typing gate ({}) should sit higher than silence-only gate ({})",
+            with_typing.params.gate_baseline_open_db,
+            no_typing.params.gate_baseline_open_db
+        );
+        assert!(with_typing.params.gate_baseline_open_db <= speech.p10_quiet_db - 2.0);
+        assert!(analyze_typing(&[], &silence).duration_secs == 0.0);
     }
 }

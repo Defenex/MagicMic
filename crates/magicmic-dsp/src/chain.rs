@@ -186,6 +186,11 @@ impl VoiceChain {
 
         let mut cap_a = false;
         let mut cap_b = false;
+        let mut gate_open = true;
+        let mut gate_attenuation_db = 0.0_f32;
+        let mut deesser_gr_db = 0.0_f32;
+        let mut compressor_gr_db = 0.0_f32;
+        let mut active_ai = AiBackendId::Bypass;
 
         macro_rules! tap_point {
             ($point:expr) => {
@@ -196,65 +201,99 @@ impl VoiceChain {
             };
         }
 
+        // Fast early-out: when no crossfade alt tap is needed and the requested tap has
+        // already been captured, skip downstream DSP stages completely (avoids wasting
+        // CPU running AI denoise during Unfiltered / early-stage audition playback).
+        macro_rules! maybe_early_out {
+            () => {
+                if alt_tap.is_none() && cap_a {
+                    let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                    self.last_snapshot = MeterSnapshot {
+                        input_peak_db,
+                        input_rms_db,
+                        output_peak_db: input_peak_db,
+                        output_rms_db: input_rms_db,
+                        gate_open,
+                        gate_attenuation_db,
+                        compressor_gr_db,
+                        deesser_gr_db,
+                        active_ai_backend: active_ai,
+                        frame_time_us: elapsed_us,
+                        xruns: self.last_snapshot.xruns,
+                    };
+                    return true;
+                }
+            };
+        }
+
         // Raw input tap.
         tap_point!(AuditionTap::Unfiltered);
+        maybe_early_out!();
 
         // 1. High-Pass Filter
         tap_point!(AuditionTap::BeforeStage(StageId::Hpf));
+        maybe_early_out!();
         if self.params.advanced.hpf.enabled {
             self.hpf.process_frame(frame);
         }
         tap_point!(AuditionTap::AfterStage(StageId::Hpf));
+        maybe_early_out!();
 
         // 2. AI Denoise & Dereverb
         tap_point!(AuditionTap::BeforeStage(StageId::AiEnhance));
-        let active_ai = if self.params.advanced.ai.enabled {
+        maybe_early_out!();
+        active_ai = if self.params.advanced.ai.enabled {
             self.ai.process_frame(frame);
             self.ai.backend_id()
         } else {
             AiBackendId::Bypass
         };
         tap_point!(AuditionTap::AfterStage(StageId::AiEnhance));
+        maybe_early_out!();
 
         // 3. Noise Gate
         tap_point!(AuditionTap::BeforeStage(StageId::Gate));
-        let (gate_open, gate_attenuation_db) = if self.params.advanced.gate.enabled {
+        maybe_early_out!();
+        if self.params.advanced.gate.enabled {
             self.gate.process_frame(frame);
-            (self.gate.is_open(), self.gate.attenuation_db())
-        } else {
-            (true, 0.0)
-        };
+            gate_open = self.gate.is_open();
+            gate_attenuation_db = self.gate.attenuation_db();
+        }
         tap_point!(AuditionTap::AfterStage(StageId::Gate));
+        maybe_early_out!();
 
         // 4. Parametric Voice EQ
         tap_point!(AuditionTap::BeforeStage(StageId::Eq));
+        maybe_early_out!();
         if self.params.advanced.eq.enabled {
             self.eq.process_frame(frame);
         }
         tap_point!(AuditionTap::AfterStage(StageId::Eq));
+        maybe_early_out!();
 
         // 5. De-Esser
         tap_point!(AuditionTap::BeforeStage(StageId::DeEsser));
-        let deesser_gr_db = if self.params.advanced.deesser.enabled {
+        maybe_early_out!();
+        if self.params.advanced.deesser.enabled {
             self.deesser.process_frame(frame);
-            self.deesser.gr_db()
-        } else {
-            0.0
-        };
+            deesser_gr_db = self.deesser.gr_db();
+        }
         tap_point!(AuditionTap::AfterStage(StageId::DeEsser));
+        maybe_early_out!();
 
         // 6. Compressor
         tap_point!(AuditionTap::BeforeStage(StageId::Compressor));
-        let compressor_gr_db = if self.params.advanced.compressor.enabled {
+        maybe_early_out!();
+        if self.params.advanced.compressor.enabled {
             self.compressor.process_frame(frame);
-            self.compressor.gr_db()
-        } else {
-            0.0
-        };
+            compressor_gr_db = self.compressor.gr_db();
+        }
         tap_point!(AuditionTap::AfterStage(StageId::Compressor));
+        maybe_early_out!();
 
         // 7. Brickwall Peak Limiter
         tap_point!(AuditionTap::BeforeStage(StageId::Limiter));
+        maybe_early_out!();
         if self.params.advanced.limiter.enabled {
             self.limiter.process_frame(frame);
         }

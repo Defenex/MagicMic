@@ -1,6 +1,6 @@
 use crate::components::meters::slider_with_bounds;
 use crate::components::{badge, eq_curve_canvas, gr_meter, level_meter, segmented_control, studio_toggle};
-use crate::state::{ActiveDrag, MagicMicApp, PopoverKind, SliderKey};
+use crate::state::{ActiveDrag, MagicMicApp, PendingCloseAction, PopoverKind, SliderKey};
 use crate::theme;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -44,6 +44,7 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
     let show_vb_banner = app.devices.detected_virtual_cable_id.is_none();
     let bypassed = app.profile.chain.master_bypass;
     let popover = app.open_popover;
+    let pending_close = app.pending_close_action;
 
     let mut root = div()
         .size_full()
@@ -65,6 +66,7 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                 .gap(px(12.0))
                 .when(show_vb_banner, |d| d.child(render_vb_cable_banner(cx)))
                 .child(render_meter_strip(app))
+                .child(render_save_revert_bar(app, cx))
                 .when(bypassed, |d| {
                     d.child(
                         div()
@@ -123,8 +125,308 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
     if let Some(kind) = popover {
         root = root.child(render_popover_layer(app, kind, cx));
     }
+    if let Some(action) = pending_close {
+        root = root.child(render_unsaved_changes_modal(action, cx));
+    }
 
     root.into_any_element()
+}
+
+fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let dirty = app.has_unsaved_changes();
+    let has_setup = app.profile.calibrated_chain.is_some();
+
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(theme::CONTROL_RADIUS)
+        .bg(if dirty {
+            theme::amber_soft()
+        } else {
+            theme::card_bg()
+        })
+        .border_1()
+        .border_color(if dirty {
+            theme::with_alpha(theme::AMBER_HEX, 130)
+        } else {
+            theme::border_color()
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(if dirty {
+                    badge("Unsaved changes", theme::amber(), theme::base_bg())
+                } else {
+                    badge("Saved", theme::green(), theme::green_soft())
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if dirty {
+                            theme::text_primary()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(if dirty {
+                            "Tweaks are live right now — click Save to keep them or Revert to undo."
+                        } else if has_setup {
+                            "Active settings match your saved setup."
+                        } else {
+                            "Active settings are saved."
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(has_setup, |d| {
+                    d.child(
+                        div()
+                            .id("dash-reset-setup-btn")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme::elevated_bg())
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme::text_primary()))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.reset_to_calibrated_setup();
+                                cx.notify();
+                            }))
+                            .child("Reset to Setup"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("dash-reset-baseline-btn")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::text_primary()))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reset_to_hardware_baseline();
+                            cx.notify();
+                        }))
+                        .child("Reset to Baseline"),
+                )
+                .when(dirty, |d| {
+                    d.child(
+                        div()
+                            .id("dash-revert-btn")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme::elevated_bg())
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme::amber()))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.revert_unsaved_changes();
+                                cx.notify();
+                            }))
+                            .child("Revert"),
+                    )
+                    .child(
+                        div()
+                            .id("dash-save-btn")
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme::green())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::base_bg())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.save_dashboard_changes();
+                                cx.notify();
+                            }))
+                            .child("Save"),
+                    )
+                }),
+        )
+}
+
+pub fn render_unsaved_changes_modal(
+    action: PendingCloseAction,
+    cx: &mut Context<MagicMicApp>,
+) -> AnyElement {
+    let (title, body, save_label, discard_label) = match action {
+        PendingCloseAction::HideToTray => (
+            "Save changes before closing?",
+            "You have unsaved effect tweaks from the main screen. Closing without saving will revert MagicMic back to your last saved setup values.",
+            "Save & Close",
+            "Discard & Revert",
+        ),
+        PendingCloseAction::QuitApp => (
+            "Save changes before quitting?",
+            "You have unsaved effect tweaks from the main screen. Quitting without saving will revert your saved settings to the last applied setup.",
+            "Save & Quit",
+            "Discard & Quit",
+        ),
+    };
+
+    div()
+        .id("unsaved-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme::with_alpha(0x000000, 160))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.pending_close_action = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("unsaved-modal-card")
+                .w(px(430.0))
+                .p(px(20.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::amber())
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .on_click(|_, _, _| {})
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge("Unsaved", theme::amber(), theme::amber_soft()))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(body),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("modal-cancel-btn")
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(theme::CONTROL_RADIUS)
+                                .bg(theme::elevated_bg())
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.pending_close_action = None;
+                                    cx.notify();
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("modal-discard-btn")
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(theme::CONTROL_RADIUS)
+                                .bg(theme::red_soft())
+                                .border_1()
+                                .border_color(theme::red())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::red())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.revert_unsaved_changes();
+                                    app.pending_close_action = None;
+                                    app.allow_close_without_prompt = true;
+                                    match action {
+                                        PendingCloseAction::HideToTray => {
+                                            app.stop_meter_polling();
+                                            window.remove_window();
+                                        }
+                                        PendingCloseAction::QuitApp => {
+                                            app.stop_meter_polling();
+                                            let _ = app
+                                                .engine
+                                                .commands
+                                                .try_send(magicmic_audio::EngineCommand::Shutdown);
+                                            cx.quit();
+                                        }
+                                    }
+                                }))
+                                .child(discard_label),
+                        )
+                        .child(
+                            div()
+                                .id("modal-save-btn")
+                                .px(px(13.0))
+                                .py(px(6.0))
+                                .rounded(theme::CONTROL_RADIUS)
+                                .bg(theme::green())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::base_bg())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.save_dashboard_changes();
+                                    app.pending_close_action = None;
+                                    app.allow_close_without_prompt = true;
+                                    match action {
+                                        PendingCloseAction::HideToTray => {
+                                            app.stop_meter_polling();
+                                            window.remove_window();
+                                        }
+                                        PendingCloseAction::QuitApp => {
+                                            app.stop_meter_polling();
+                                            let _ = app
+                                                .engine
+                                                .commands
+                                                .try_send(magicmic_audio::EngineCommand::Shutdown);
+                                            cx.quit();
+                                        }
+                                    }
+                                }))
+                                .child(save_label),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
@@ -147,19 +449,19 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
         theme::amber()
     };
 
-    let active_ai = app.meters.active_ai_backend;
+    let active_ai = if !app.profile.chain.advanced.ai.enabled || app.profile.chain.master_bypass {
+        AiBackendId::Bypass
+    } else if app.engine_status.active_ai_backend != AiBackendId::Bypass {
+        app.engine_status.active_ai_backend
+    } else {
+        app.meters.active_ai_backend
+    };
     let (ai_label, ai_fg, ai_bg) = match active_ai {
-        AiBackendId::NvidiaMaxine => ("NVIDIA Maxine RTX", theme::green(), theme::green_soft()),
+        AiBackendId::NvidiaMaxine => ("AI: NVIDIA Maxine", theme::green(), theme::green_soft()),
         AiBackendId::DeepFilterNet => {
-            ("DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
+            ("AI: DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
         }
-        AiBackendId::Bypass => {
-            if app.engine_status.maxine_status.is_available() {
-                ("RTX Maxine Ready", theme::green(), theme::green_soft())
-            } else {
-                ("DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
-            }
-        }
+        AiBackendId::Bypass => ("AI: Off", theme::text_muted(), theme::elevated_bg()),
     };
 
     let bypassed = app.profile.chain.master_bypass;
@@ -696,7 +998,6 @@ fn card_shell(
                                 let cur = app.profile.chain.stage_enabled(stage);
                                 app.profile.chain.set_stage_enabled(stage, !cur);
                                 app.push_params_to_engine();
-                                app.save_profile();
                                 cx.notify();
                             }),
                         ))
@@ -771,7 +1072,7 @@ fn render_noise_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> An
     let dn_pct = (app.profile.chain.simple.denoise_strength * 100.0).round() as i32;
     let dr_pct = (app.profile.chain.simple.dereverb_strength * 100.0).round() as i32;
     let hpf_hz = app.profile.chain.advanced.hpf.cutoff_hz;
-    let pref = app.profile.ai_preference;
+    let pref = app.profile.chain.advanced.ai.preference;
 
     let s1 = make_slider(app, SliderKey::Denoise, "dash-denoise", "Background Noise", format!("{dn_pct}%"), theme::purple_ai(), cx);
     let s2 = make_slider(app, SliderKey::Dereverb, "dash-dereverb", "Room Echo", format!("{dr_pct}%"), theme::purple_ai(), cx);
@@ -1331,34 +1632,87 @@ fn render_output_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>
     list
 }
 
-fn render_ai_info_popover(app: &MagicMicApp, _cx: &mut Context<MagicMicApp>) -> impl IntoElement {
-    let detail = match &app.engine_status.maxine_status {
-        MaxineStatus::Available { dll_path } => {
-            format!("NVIDIA Maxine Audio Effects SDK detected at:\n{dll_path}")
+fn render_ai_info_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let active_ai = app.engine_status.active_ai_backend;
+    let (active_text, active_fg, active_bg) = match active_ai {
+        AiBackendId::NvidiaMaxine => ("NVIDIA Maxine RTX", theme::green(), theme::green_soft()),
+        AiBackendId::DeepFilterNet => {
+            ("DeepFilterNet CPU", theme::purple_ai(), theme::purple_ai_soft())
         }
-        MaxineStatus::RedistributableMissingOnRtx => {
-            "An NVIDIA RTX GPU was detected, but the free NVIDIA Audio Effects Redistributable is missing. Install it to unlock ultra-low-latency GPU denoise + dereverb! Meanwhile, MagicMic is running DeepFilterNet on CPU."
-                .to_string()
-        }
-        MaxineStatus::UnsupportedOrNotFound { reason } => {
+        AiBackendId::Bypass => ("Bypassed / Off", theme::text_muted(), theme::elevated_bg()),
+    };
+    let pref_idx = match app.profile.chain.advanced.ai.preference {
+        AiBackendPreference::Auto => 0,
+        AiBackendPreference::NvidiaMaxine => 1,
+        AiBackendPreference::DeepFilterNet => 2,
+    };
+    let (sdk_status_text, sdk_fg) = match &app.engine_status.maxine_status {
+        MaxineStatus::Available { dll_path } => (
+            format!("Maxine SDK found & ready:\n{dll_path}"),
+            theme::green(),
+        ),
+        MaxineStatus::LoadFailed { dll_path, error } => (
             format!(
-                "Using built-in DeepFilterNet3 (CPU) for studio-grade 48 kHz voice isolation. Maxine RTX status: {reason}"
-            )
-        }
+                "Maxine DLL was found at {dll_path}, but failed to initialize (falling back to DeepFilterNet CPU):\n{error}"
+            ),
+            theme::amber(),
+        ),
+        MaxineStatus::RedistributableMissingOnRtx => (
+            "NVIDIA RTX GPU detected, but the Audio Effects Redistributable is not installed. MagicMic is running DeepFilterNet on CPU."
+                .to_string(),
+            theme::amber(),
+        ),
+        MaxineStatus::UnsupportedOrNotFound { reason } => (
+            format!("Maxine RTX not detected ({reason}). Using built-in DeepFilterNet3 CPU."),
+            theme::text_muted(),
+        ),
     };
 
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(9.0))
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child("AI Noise & Echo Engine"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("AI Noise & Echo Engine"),
+                )
+                .child(badge(active_text, active_fg, active_bg)),
         )
-        .child(div().text_xs().text_color(theme::text_muted()).child(detail))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Switch Engine:"),
+                )
+                .child(segmented_control(
+                    "ai-popover-pref",
+                    &["Auto", "Maxine RTX", "DeepFilter CPU"],
+                    pref_idx,
+                    cx.listener(|app, idx: &usize, _, cx| {
+                        let p = match *idx {
+                            0 => AiBackendPreference::Auto,
+                            1 => AiBackendPreference::NvidiaMaxine,
+                            _ => AiBackendPreference::DeepFilterNet,
+                        };
+                        app.set_ai_preference(p);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(div().text_xs().text_color(sdk_fg).child(sdk_status_text))
         .child(
             div()
                 .id("nv-sdk-link")
@@ -1381,7 +1735,7 @@ fn render_ai_info_popover(app: &MagicMicApp, _cx: &mut Context<MagicMicApp>) -> 
 }
 
 fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
-    let pref_idx = match app.profile.ai_preference {
+    let pref_idx = match app.profile.chain.advanced.ai.preference {
         AiBackendPreference::Auto => 0,
         AiBackendPreference::NvidiaMaxine => 1,
         AiBackendPreference::DeepFilterNet => 2,

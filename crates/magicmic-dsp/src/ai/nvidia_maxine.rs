@@ -15,7 +15,11 @@ pub const NVAFX_EFFECT_DEREVERB: &str = "dereverb";
 pub const NVAFX_EFFECT_DEREVERB_DENOISER: &str = "dereverb_denoiser";
 
 const NVAFX_PARAM_MODEL_PATH: &str = "model_path";
+const NVAFX_PARAM_INPUT_SAMPLE_RATE: &str = "input_sample_rate";
+const NVAFX_PARAM_OUTPUT_SAMPLE_RATE: &str = "output_sample_rate";
 const NVAFX_PARAM_SAMPLE_RATE: &str = "sample_rate";
+const NVAFX_PARAM_NUM_STREAMS: &str = "num_streams";
+const NVAFX_PARAM_NUM_INPUT_SAMPLES_PER_FRAME: &str = "num_input_samples_per_frame";
 const NVAFX_PARAM_NUM_SAMPLES_PER_FRAME: &str = "num_samples_per_frame";
 const NVAFX_PARAM_INTENSITY_RATIO: &str = "intensity_ratio";
 
@@ -103,15 +107,38 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
 
 fn find_model_path(dll_path: &Path, kind: MaxineEffectKind) -> Option<PathBuf> {
     let mut search_dirs = Vec::new();
+    let mut sdk_roots = Vec::new();
+
     if let Some(dir) = dll_path.parent() {
         search_dirs.push(dir.join("models"));
         search_dirs.push(dir.to_path_buf());
+        sdk_roots.push(dir.to_path_buf());
         if let Some(parent) = dir.parent() {
             search_dirs.push(parent.join("models"));
+            sdk_roots.push(parent.to_path_buf());
         }
     }
     if let Ok(root) = std::env::var("AFX_SDK_ROOT") {
-        search_dirs.push(PathBuf::from(root).join("models"));
+        let root_path = PathBuf::from(root);
+        search_dirs.push(root_path.join("models"));
+        sdk_roots.push(root_path);
+    }
+    let default_root = PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NVIDIA Audio Effects SDK");
+    search_dirs.push(default_root.join("models"));
+    sdk_roots.push(default_root);
+
+    // Also scan NGC / SDK v1.6+ `features/<effect>/` and `features/<effect>/models/` layouts.
+    for root in sdk_roots {
+        let features_dir = root.join("features");
+        if let Ok(entries) = std::fs::read_dir(features_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    search_dirs.push(p.join("models"));
+                    search_dirs.push(p);
+                }
+            }
+        }
     }
 
     for dir in search_dirs {
@@ -157,7 +184,18 @@ struct MaxineApi {
 impl MaxineApi {
     fn load(dll_path: &Path) -> Result<Self, AiError> {
         // SAFETY: Loading a vendor-provided native DLL from a verified file path.
-        let lib = unsafe { Library::new(dll_path) }.map_err(|e| {
+        // On Windows, `LOAD_WITH_ALTERED_SEARCH_PATH` (0x0000_0008) lets Windows
+        // resolve companion CUDA/TensorRT DLLs from the same SDK directory.
+        #[cfg(windows)]
+        let lib = unsafe {
+            use libloading::os::windows::Library as WinLibrary;
+            const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+            WinLibrary::load_with_flags(dll_path, LOAD_WITH_ALTERED_SEARCH_PATH).map(Library::from)
+        };
+        #[cfg(not(windows))]
+        let lib = unsafe { Library::new(dll_path) };
+
+        let lib = lib.map_err(|e| {
             AiError::Unavailable(format!(
                 "Failed to load {}: {e}",
                 dll_path.display()
@@ -225,6 +263,9 @@ impl NvidiaMaxineEnhancer {
     pub fn try_new(denoise_strength: f32, dereverb_strength: f32) -> Result<Self, AiError> {
         let dll_path = match detect_maxine_status() {
             MaxineStatus::Available { dll_path } => PathBuf::from(dll_path),
+            MaxineStatus::LoadFailed { error, .. } => {
+                return Err(AiError::Unavailable(error));
+            }
             MaxineStatus::RedistributableMissingOnRtx => {
                 return Err(AiError::Unavailable(
                     "NVIDIA Maxine redistributable missing on RTX GPU.".to_string(),
@@ -286,28 +327,38 @@ impl NvidiaMaxineEnhancer {
         }
 
         let init_result = (|| -> Result<(), AiError> {
-            if let Some(model_path) = find_model_path(dll_path, kind) {
-                let param = CString::new(NVAFX_PARAM_MODEL_PATH).unwrap();
-                let val = CString::new(model_path.to_string_lossy().as_bytes())
-                    .map_err(|e| AiError::Runtime(format!("Invalid model path: {e}")))?;
-                let st = unsafe { (api.set_string)(handle, param.as_ptr(), val.as_ptr()) };
+            let model_path = find_model_path(dll_path, kind).ok_or_else(|| {
+                AiError::Unavailable(format!(
+                    "No matching model ({}) found near {} (checked models/ and features/).",
+                    kind.model_filenames().join(" or "),
+                    dll_path.display()
+                ))
+            })?;
+            let param = CString::new(NVAFX_PARAM_MODEL_PATH).unwrap();
+            let val = CString::new(model_path.to_string_lossy().as_bytes())
+                .map_err(|e| AiError::Runtime(format!("Invalid model path: {e}")))?;
+            let st = unsafe { (api.set_string)(handle, param.as_ptr(), val.as_ptr()) };
+            if st != NVAFX_STATUS_SUCCESS {
+                return Err(AiError::Runtime(format!(
+                    "NvAFX_SetString(model_path={}) failed with status {st}",
+                    model_path.display()
+                )));
+            }
+
+            // Set both v0.x/v1.x and v2.x parameter names; unsupported legacy names are non-fatal.
+            for (name, value) in [
+                (NVAFX_PARAM_INPUT_SAMPLE_RATE, SAMPLE_RATE),
+                (NVAFX_PARAM_OUTPUT_SAMPLE_RATE, SAMPLE_RATE),
+                (NVAFX_PARAM_SAMPLE_RATE, SAMPLE_RATE),
+                (NVAFX_PARAM_NUM_STREAMS, 1),
+                (NVAFX_PARAM_NUM_INPUT_SAMPLES_PER_FRAME, FRAME_SIZE as u32),
+                (NVAFX_PARAM_NUM_SAMPLES_PER_FRAME, FRAME_SIZE as u32),
+            ] {
+                let p = CString::new(name).unwrap();
+                let st = unsafe { (api.set_u32)(handle, p.as_ptr(), value) };
                 if st != NVAFX_STATUS_SUCCESS {
-                    return Err(AiError::Runtime(format!(
-                        "NvAFX_SetString(model_path) failed with status {st}"
-                    )));
+                    debug!("NvAFX_SetU32({name}={value}) returned status {st}");
                 }
-            }
-
-            let sr_param = CString::new(NVAFX_PARAM_SAMPLE_RATE).unwrap();
-            let st = unsafe { (api.set_u32)(handle, sr_param.as_ptr(), SAMPLE_RATE) };
-            if st != NVAFX_STATUS_SUCCESS {
-                debug!("NvAFX_SetU32(sample_rate) returned status {st}");
-            }
-
-            let ns_param = CString::new(NVAFX_PARAM_NUM_SAMPLES_PER_FRAME).unwrap();
-            let st = unsafe { (api.set_u32)(handle, ns_param.as_ptr(), FRAME_SIZE as u32) };
-            if st != NVAFX_STATUS_SUCCESS {
-                debug!("NvAFX_SetU32(num_samples_per_frame) returned status {st}");
             }
 
             let int_param = CString::new(NVAFX_PARAM_INTENSITY_RATIO).unwrap();

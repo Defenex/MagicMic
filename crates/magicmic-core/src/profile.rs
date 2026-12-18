@@ -31,6 +31,8 @@ pub struct UserProfile {
     pub monitor_device_name: Option<String>,
     pub hardware: HardwareSelection,
     pub chain: ChainParams,
+    /// Snapshot of the last Guided Setup-calculated chain for one-click reset.
+    pub calibrated_chain: Option<ChainParams>,
     pub ai_preference: AiBackendPreference,
     pub start_with_windows: bool,
     pub calibration_completed: bool,
@@ -48,6 +50,7 @@ impl Default for UserProfile {
             monitor_device_name: None,
             hardware: HardwareSelection::default(),
             chain: ChainParams::default(),
+            calibrated_chain: None,
             ai_preference: AiBackendPreference::Auto,
             start_with_windows: false,
             calibration_completed: false,
@@ -104,6 +107,7 @@ mod tests {
         profile.calibration_completed = true;
         profile.chain.simple.denoise_strength = 0.72;
         profile.chain.apply_simple_controls();
+        profile.calibrated_chain = Some(profile.chain.clone());
 
         let dir = std::env::temp_dir().join(format!("magicmic_profile_test_{}", std::process::id()));
         let path = dir.join("profile.toml");
@@ -112,5 +116,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(loaded, profile);
+    }
+
+    #[test]
+    fn profile_defaults_calibrated_chain_when_omitted() {
+        let minimal = "profile_name = \"Default\"\n";
+        let loaded: UserProfile = toml::from_str(minimal).expect("parse should succeed");
+        assert!(loaded.calibrated_chain.is_none());
     }
 }

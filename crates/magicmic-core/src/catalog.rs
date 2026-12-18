@@ -71,8 +71,34 @@ impl InterfaceKind {
         match self {
             InterfaceKind::UsbDirect => "USB Direct",
             InterfaceKind::Motherboard35mm => "3.5mm PC Jack",
-            InterfaceKind::XlrEntry => "XLR Audio Interface (Entry)",
-            InterfaceKind::XlrPro => "XLR Audio Interface (Pro / Low-Noise)",
+            InterfaceKind::XlrEntry => "Budget XLR Interface",
+            InterfaceKind::XlrPro => "Clean Desktop / Pro XLR",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            InterfaceKind::UsbDirect => "USB Direct",
+            InterfaceKind::Motherboard35mm => "3.5mm Jack",
+            InterfaceKind::XlrEntry => "Budget XLR",
+            InterfaceKind::XlrPro => "Desktop / Pro XLR",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            InterfaceKind::UsbDirect => {
+                "USB microphone plugged straight into your PC (e.g., Blue Yeti, Elgato Wave:3, HyperX QuadCast, Shure MV7 USB)."
+            }
+            InterfaceKind::Motherboard35mm => {
+                "Headset or mic plugged into a motherboard or case 3.5mm jack (typically has a higher hum and noise floor)."
+            }
+            InterfaceKind::XlrEntry => {
+                "Entry-level XLR interfaces (~45–55 dB gain, noisier near max dial — e.g., Behringer UM2, M-Audio M-Track, Scarlett Gen 1–3)."
+            }
+            InterfaceKind::XlrPro => {
+                "Low-noise desktop & studio XLR interfaces (~58+ dB clean gain — e.g., Audient EVO 4 / iD4, Scarlett 4th Gen, MOTU M2, Wave XLR, GoXLR, SSL 2)."
+            }
         }
     }
 }

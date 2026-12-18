@@ -5,7 +5,7 @@ pub mod sink;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
-use magicmic_core::{AuditionTap, ChainParams, MaxineStatus, SharedMeters};
+use magicmic_core::{AiBackendId, AuditionTap, ChainParams, MaxineStatus, SharedMeters};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -67,6 +67,7 @@ impl AudioOutputSink for NullSink {
 pub enum CaptureMode {
     Idle,
     RecordingSilence,
+    RecordingTyping,
     RecordingSpeech,
 }
 
@@ -92,6 +93,7 @@ pub struct EngineStatus {
     pub output_active: bool,
     pub monitor_active: bool,
     pub last_error: Option<String>,
+    pub active_ai_backend: AiBackendId,
     pub maxine_status: MaxineStatus,
 }
 
@@ -103,6 +105,7 @@ impl Default for EngineStatus {
             output_active: false,
             monitor_active: false,
             last_error: None,
+            active_ai_backend: AiBackendId::Bypass,
             maxine_status: magicmic_dsp::detect_maxine_status(),
         }
     }
@@ -405,5 +408,48 @@ mod tests {
         handle.commands.send(EngineCommand::Shutdown).unwrap();
         join.join().unwrap();
         assert!(!handle.status().running);
+    }
+
+    #[test]
+    fn audition_loop_is_not_double_clocked_by_capture_packets() {
+        let (handle, mut cap_prod, _out_cons, mut mon_cons, join) =
+            engine::start_headless_for_test(ChainParams::default());
+
+        // Distinct non-zero buffer so every frame is verifiable.
+        let phrase = vec![0.25_f32; FRAME_SIZE * 20];
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionBuffer(Some(Arc::new(phrase))))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionTap(AuditionTap::Unfiltered))
+            .unwrap();
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionPlaying(true))
+            .unwrap();
+
+        // Blast 12 capture frames quickly (~120 ms worth of mic input) in ~35 ms wall time.
+        // If audition were double-clocked from capture frames, monitor would receive >= 12 frames.
+        // With single-clock pacing, monitor should only emit ~3-6 frames over 45 ms.
+        let mic_burst = sine_wave(220.0, SAMPLE_RATE, FRAME_SIZE * 12, 0.1);
+        let _ = cap_prod.push_partial_slice(&mic_burst);
+        std::thread::sleep(Duration::from_millis(45));
+
+        handle
+            .commands
+            .send(EngineCommand::SetAuditionPlaying(false))
+            .unwrap();
+        let mut mon_buf = vec![0.0_f32; FRAME_SIZE * 20];
+        let (mon_popped, _) = mon_cons.pop_partial_slice(&mut mon_buf);
+        let emitted_frames = mon_popped.len() / FRAME_SIZE;
+        assert!(
+            emitted_frames >= 2 && emitted_frames <= 8,
+            "expected ~4-5 wall-clocked frames over 45ms, got {emitted_frames} (double-clocking?)"
+        );
+
+        handle.commands.send(EngineCommand::Shutdown).unwrap();
+        join.join().unwrap();
     }
 }

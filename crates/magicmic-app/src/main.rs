@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::Root;
 use magicmic_audio::{AudioEngine, AudioEngineHandle, EngineCommand, discover_devices};
 use magicmic_core::UserProfile;
-use state::{AppScreen, AuditionChoice, MagicMicApp, WizardStep};
+use state::{AppScreen, AuditionChoice, MagicMicApp, PendingCloseAction, WizardStep};
 use std::sync::Arc;
 use std::time::Duration;
 use tray::{TrayCommand, TrayHandle};
@@ -108,9 +108,6 @@ impl Render for MagicMicApp {
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
                     if app.active_drag.take().is_some() {
-                        if app.screen == AppScreen::Dashboard {
-                            app.save_profile();
-                        }
                         cx.notify();
                     }
                 }),
@@ -119,9 +116,6 @@ impl Render for MagicMicApp {
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
                     if app.active_drag.take().is_some() {
-                        if app.screen == AppScreen::Dashboard {
-                            app.save_profile();
-                        }
                         cx.notify();
                     }
                 }),
@@ -179,6 +173,45 @@ fn handle_key_down(app: &mut MagicMicApp, event: &KeyDownEvent, cx: &mut Context
         }
     }
 
+    // Mini type-racer keyboard noise calibration in Wizard Step 2c
+    if app.screen == AppScreen::Wizard && app.wizard_step == WizardStep::CaptureTyping {
+        match key {
+            "backspace" => {
+                app.handle_typing_backspace();
+                cx.notify();
+                return;
+            }
+            "space" => {
+                app.handle_typing_char(' ');
+                cx.notify();
+                return;
+            }
+            "escape" | "enter" | "tab" => {
+                return;
+            }
+            _ => {
+                if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                    if let Some(ch) = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .and_then(|s| s.chars().next())
+                    {
+                        app.handle_typing_char(ch);
+                        cx.notify();
+                        return;
+                    } else if key.chars().count() == 1 {
+                        if let Some(ch) = key.chars().next() {
+                            app.handle_typing_char(ch);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Audition A/B/C hotkeys: 1, 2, 3
     if app.screen == AppScreen::Wizard && app.wizard_step.has_audition_bar() {
         match key {
@@ -225,11 +258,23 @@ fn open_main_window(app_entity: Entity<MagicMicApp>, cx: &mut App) {
 
         let stop_entity = entity_for_close.clone();
         window.on_window_should_close(cx, move |_window, cx| {
-            // Stop UI polling so closing to tray uses 0% GPU UI draw!
-            stop_entity.update(cx, |app, _cx| {
-                app.stop_meter_polling();
+            let mut should_close = true;
+            stop_entity.update(cx, |app, cx| {
+                if app.allow_close_without_prompt {
+                    app.allow_close_without_prompt = false;
+                    app.stop_meter_polling();
+                    return;
+                }
+                if app.screen == AppScreen::Dashboard && app.has_unsaved_changes() {
+                    app.pending_close_action = Some(PendingCloseAction::HideToTray);
+                    should_close = false;
+                    cx.notify();
+                } else {
+                    // Stop UI polling so closing to tray uses 0% GPU UI draw!
+                    app.stop_meter_polling();
+                }
             });
-            true
+            should_close
         });
 
         let view = entity_for_close.clone();
@@ -317,7 +362,22 @@ fn main() {
                                 });
                             }
                             TrayCommand::Quit => {
-                                let _ = cx.update(|cx| {
+                                cx.update(|cx| {
+                                    let needs_prompt = tray_entity.read(cx).has_unsaved_changes();
+                                    if needs_prompt {
+                                        tray_entity.update(cx, |app, cx| {
+                                            app.screen = AppScreen::Dashboard;
+                                            app.pending_close_action =
+                                                Some(PendingCloseAction::QuitApp);
+                                            cx.notify();
+                                        });
+                                        if cx.windows().is_empty() {
+                                            open_main_window(tray_entity.clone(), cx);
+                                        } else {
+                                            cx.activate(true);
+                                        }
+                                        return;
+                                    }
                                     tray_entity.update(cx, |app, _cx| {
                                         app.stop_meter_polling();
                                         app.save_profile();
@@ -327,7 +387,12 @@ fn main() {
                                         .try_send(EngineCommand::Shutdown);
                                     cx.quit();
                                 });
-                                return;
+                                let still_open = cx.update(|cx| {
+                                    tray_entity.read(cx).pending_close_action.is_some()
+                                });
+                                if !still_open {
+                                    return;
+                                }
                             }
                         }
                     }

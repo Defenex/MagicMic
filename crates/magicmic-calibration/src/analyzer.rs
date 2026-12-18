@@ -1,4 +1,4 @@
-use crate::{GainCheckReport, GainStatus, SilenceReport, SpeechReport, SAMPLE_RATE};
+use crate::{GainCheckReport, GainStatus, SilenceReport, SpeechReport, TypingReport, SAMPLE_RATE};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use std::f32::consts::PI;
@@ -209,54 +209,55 @@ pub fn analyze_gain_check(samples: &[f32]) -> GainCheckReport {
         linear_to_db(compute_rms(samples))
     };
 
-    let target_rms_db = -18.0;
+    // Tuned for everyday Discord / game VoIP / call levels rather than hot studio stems.
+    let target_rms_db = -24.0;
     let peak_safe_ceiling_db = -3.0;
     let raw_delta = (target_rms_db - rms_db).min(peak_safe_ceiling_db - peak_db);
 
-    let (status, suggested_delta_db, advice) = if peak_db >= -1.0 || rms_db > -10.0 {
+    let (status, suggested_delta_db, advice) = if peak_db >= -1.5 || rms_db > -14.0 {
         let delta = raw_delta.clamp(-30.0, 0.0);
-        let msg = if peak_db >= -1.0 {
+        let msg = if peak_db >= -1.5 {
             format!(
-                "Clipping detected (peak {peak_db:.1} dBFS). Lower input gain by {:.1} dB for safe headroom.",
+                "Peaks hit {peak_db:.1} dBFS (near clipping). Lower mic gain by {:.1} dB for clean headroom.",
                 -delta
             )
         } else {
             format!(
-                "Input level is very hot ({rms_db:.1} dBFS RMS). Lower input gain by {:.1} dB toward -18 dBFS.",
+                "Input is hotter than typical VoIP/call levels ({rms_db:.1} dBFS RMS). Lower gain by {:.1} dB toward -24 dBFS.",
                 -delta
             )
         };
         (GainStatus::Clipping, delta, msg)
-    } else if rms_db < -28.0 {
+    } else if rms_db < -36.0 {
         let delta = raw_delta.clamp(-24.0, 36.0);
         let msg = if delta > 0.5 {
             format!(
-                "Input is a bit quiet ({rms_db:.1} dBFS RMS). Raise mic gain by ~{delta:.1} dB toward -18 dBFS."
+                "Input is quite quiet ({rms_db:.1} dBFS RMS). Raise mic gain by ~{delta:.1} dB toward -24 dBFS."
             )
         } else {
             format!(
-                "Average level is quiet ({rms_db:.1} dBFS RMS) but peaks hit {peak_db:.1} dBFS. Speak more evenly or lower gain by {:.1} dB.",
+                "Average level is quiet ({rms_db:.1} dBFS RMS) while peaks hit {peak_db:.1} dBFS. Speak closer or trim gain by {:.1} dB.",
                 (-delta).max(0.0)
             )
         };
         (GainStatus::TooQuiet, delta, msg)
     } else {
-        let delta = if raw_delta.abs() < 2.0 && peak_db <= peak_safe_ceiling_db {
+        let delta = if raw_delta.abs() < 3.0 && peak_db <= peak_safe_ceiling_db {
             0.0
         } else {
             raw_delta.clamp(-12.0, 12.0)
         };
         let msg = if delta.abs() < 0.5 {
             format!(
-                "Gain is in the sweet spot ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Ready for calibration!"
+                "Great Discord / call level ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Clean headroom with no clipping!"
             )
         } else if delta > 0.0 {
             format!(
-                "Good level ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Optional +{delta:.1} dB bump to hit -18 dBFS."
+                "Good level ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Optional +{delta:.1} dB if friends say you sound quiet."
             )
         } else {
             format!(
-                "Good level ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Optional {:.1} dB trim to keep extra peak headroom.",
+                "Good level ({rms_db:.1} dBFS RMS, peak {peak_db:.1} dBFS). Optional {:.1} dB trim for extra laugh/shout headroom.",
                 -delta
             )
         };
@@ -269,6 +270,57 @@ pub fn analyze_gain_check(samples: &[f32]) -> GainCheckReport {
         status,
         suggested_delta_db,
         advice,
+    }
+}
+
+/// Analyzes a short keyboard-typing capture (no speech) to measure keystroke click peaks
+/// so the noise gate can sit cleanly above mechanical/membrane typing noise.
+pub fn analyze_typing(samples: &[f32], silence: &SilenceReport) -> TypingReport {
+    let duration_secs = samples.len() as f32 / SAMPLE_RATE as f32;
+    if samples.is_empty() {
+        return TypingReport {
+            rms_db: MIN_DB,
+            peak_db: MIN_DB,
+            p95_click_db: MIN_DB,
+            duration_secs: 0.0,
+        };
+    }
+
+    let rms_db = linear_to_db(compute_rms(samples));
+    let peak_db = linear_to_db(compute_peak(samples));
+    let floor_thresh_db = sanitize(silence.rms_db) + 3.0;
+
+    let mut all_frame_peaks = Vec::new();
+    let mut click_frame_peaks = Vec::new();
+    for chunk in samples.chunks_exact(FRAME_SIZE) {
+        let p_db = linear_to_db(compute_peak(chunk));
+        all_frame_peaks.push(p_db);
+        if p_db > floor_thresh_db {
+            click_frame_peaks.push(p_db);
+        }
+    }
+
+    let target = if !click_frame_peaks.is_empty() {
+        &mut click_frame_peaks
+    } else if !all_frame_peaks.is_empty() {
+        &mut all_frame_peaks
+    } else {
+        return TypingReport {
+            rms_db,
+            peak_db,
+            p95_click_db: peak_db,
+            duration_secs,
+        };
+    };
+
+    target.sort_by(|a, b| a.total_cmp(b));
+    let p95_click_db = percentile_sorted(target, 0.95);
+
+    TypingReport {
+        rms_db,
+        peak_db,
+        p95_click_db,
+        duration_secs,
     }
 }
 

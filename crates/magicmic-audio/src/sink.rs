@@ -10,10 +10,10 @@ use std::thread::{self, JoinHandle};
 use tracing::{debug, info, warn};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
 
-/// Default shared-mode WASAPI render buffer duration (20 ms in 100 ns units).
-const RENDER_BUFFER_HNS: i64 = 200_000;
-/// Ring buffer capacity between producer and WASAPI render thread (~200 ms at 48 kHz).
-const RENDER_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 5;
+/// Default shared-mode WASAPI render buffer duration (30 ms in 100 ns units).
+const RENDER_BUFFER_HNS: i64 = 300_000;
+/// Ring buffer capacity between producer and WASAPI render thread (~500 ms at 48 kHz).
+const RENDER_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 2;
 /// Timeout waiting on WASAPI event callbacks so shutdown stays responsive.
 const EVENT_WAIT_TIMEOUT_MS: u32 = 50;
 

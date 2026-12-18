@@ -335,6 +335,10 @@ mod tests {
             MaxineStatus::Available { dll_path } => {
                 assert!(!dll_path.is_empty());
             }
+            MaxineStatus::LoadFailed { dll_path, error } => {
+                assert!(!dll_path.is_empty());
+                assert!(!error.is_empty());
+            }
         }
     }
 

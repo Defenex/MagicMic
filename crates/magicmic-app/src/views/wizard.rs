@@ -10,7 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use magicmic_calibration::{CALIBRATION_PHRASE, GainStatus};
-use magicmic_core::{InterfaceKind, MicArchetype, StageId};
+use magicmic_core::{InterfaceKind, MicArchetype, StageId, UserProfile};
 
 const STEPPER_LABELS: [&str; 7] = [
     "Hardware",
@@ -28,6 +28,7 @@ pub fn render_wizard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> An
         WizardStep::Hardware => render_step_hardware(app, cx),
         WizardStep::CaptureGain => render_step_capture_gain(app, cx),
         WizardStep::CaptureSilence => render_step_capture_silence(app, cx),
+        WizardStep::CaptureTyping => render_step_capture_typing(app, cx),
         WizardStep::CaptureSpeech => render_step_capture_speech(app, cx),
         WizardStep::TuneNoise => render_step_tune_noise(app, cx),
         WizardStep::TuneGate => render_step_tune_gate(app, cx),
@@ -413,7 +414,12 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                         )
                         .child(segmented_control(
                             "wiz-iface",
-                            &["USB Direct", "3.5mm PC Jack", "XLR Entry", "XLR Pro"],
+                            &[
+                                InterfaceKind::UsbDirect.short_label(),
+                                InterfaceKind::Motherboard35mm.short_label(),
+                                InterfaceKind::XlrEntry.short_label(),
+                                InterfaceKind::XlrPro.short_label(),
+                            ],
                             iface_idx,
                             cx.listener(|app, idx: &usize, _, cx| {
                                 let kind = match *idx {
@@ -425,7 +431,14 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                                 app.set_wizard_interface(kind);
                                 cx.notify();
                             }),
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .max_w(px(560.0))
+                                .child(interface_kind.description()),
+                        ),
                 )
                 .child(
                     div()
@@ -515,7 +528,7 @@ fn render_step_capture_gain(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) ->
             div()
                 .text_xs()
                 .text_color(theme::text_muted())
-                .child("Speak at your normal streaming/call volume for a few seconds. Aim for peaks between -12 dB and -6 dB (emerald to early amber) with zero clipping."),
+                .child("Speak at your normal Discord / call volume for a few seconds. Anywhere between -36 dB and -14 dB RMS (with peaks below -1.5 dB) works great—no studio shouting needed!"),
         )
         .child(level_meter(
             "LIVE MICROPHONE INPUT",
@@ -695,6 +708,215 @@ fn render_step_capture_silence(app: &MagicMicApp, cx: &mut Context<MagicMicApp>)
         .into_any_element()
 }
 
+fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    let prompt = app.current_typing_prompt();
+    let prompt_chars: Vec<char> = prompt.chars().collect();
+    let typed_chars: Vec<char> = app.typing_input.chars().collect();
+    let total = prompt_chars.len().max(1);
+    let progress = (typed_chars.len() as f32 / total as f32).clamp(0.0, 1.0);
+    let wpm = app.typing_wpm();
+    let acc = app.typing_accuracy();
+    let active = app.typing_active;
+    let done = app.typing_finished_at.is_some();
+    let m = app.meters;
+
+    // Render prompt as word-wrapped per-character spans (green=correct, red=typo, cyan=cursor).
+    let mut char_row = div()
+        .p(px(14.0))
+        .rounded(theme::CONTROL_RADIUS)
+        .bg(theme::base_bg())
+        .border_1()
+        .border_color(if active {
+            theme::accent_cyan()
+        } else if done {
+            theme::green()
+        } else {
+            theme::border_color()
+        })
+        .flex()
+        .flex_wrap()
+        .gap_x(px(0.5))
+        .gap_y(px(4.0));
+
+    let mut word_start = 0usize;
+    while word_start < prompt_chars.len() {
+        let mut word_end = word_start;
+        while word_end < prompt_chars.len() && prompt_chars[word_end] != ' ' {
+            word_end += 1;
+        }
+        // Include trailing space in the same group so lines wrap cleanly on word boundaries.
+        let group_end = if word_end < prompt_chars.len() {
+            word_end + 1
+        } else {
+            word_end
+        };
+        let mut word_el = div().flex().items_center();
+        for (idx, &expected) in prompt_chars[word_start..group_end].iter().enumerate() {
+            let abs_idx = word_start + idx;
+            let disp = if expected == ' ' {
+                "\u{00A0}".to_string()
+            } else {
+                expected.to_string()
+            };
+            let is_cursor = abs_idx == typed_chars.len() && !done;
+            let (fg, bg) = if let Some(&typed) = typed_chars.get(abs_idx) {
+                if typed == expected {
+                    (theme::green(), gpui::transparent_black())
+                } else {
+                    (theme::red(), theme::red_soft())
+                }
+            } else if is_cursor {
+                (theme::base_bg(), theme::accent_cyan())
+            } else {
+                (theme::text_dim(), gpui::transparent_black())
+            };
+            word_el = word_el.child(
+                div()
+                    .px(px(0.5))
+                    .rounded(px(2.0))
+                    .bg(bg)
+                    .text_sm()
+                    .font_weight(if is_cursor {
+                        gpui::FontWeight::BOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .child(disp),
+            );
+        }
+        char_row = char_row.child(word_el);
+        word_start = group_end;
+    }
+
+    div()
+        .p(px(18.0))
+        .rounded(theme::CARD_RADIUS)
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_color())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("Step 2c: Mini Type-Racer (Keyboard Noise Test)"),
+                )
+                .child(badge("Optional", theme::accent_cyan(), theme::accent_cyan_soft())),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("Type the sentence below normally WITHOUT speaking — MagicMic listens to your keystroke clicks so your noise gate stays closed while you type in calls or games. Starts recording automatically on your first key!"),
+        )
+        .child(char_row)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(metric_chip("Progress", format!("{:.0}%", progress * 100.0)))
+                .child(metric_chip("Speed", format!("{wpm:.0} WPM")))
+                .child(metric_chip("Accuracy", format!("{acc:.0}%")))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(level_meter(
+                            "KEYBOARD CLICK LEVEL",
+                            m.input_rms_db,
+                            m.input_peak_db,
+                            app.input_peak_hold_db,
+                            None,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("wiz-typing-reset-btn")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reset_typing_test();
+                            cx.notify();
+                        }))
+                        .child("Reset"),
+                )
+                .child(
+                    div()
+                        .id("wiz-typing-prompt-btn")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.cycle_typing_prompt();
+                            cx.notify();
+                        }))
+                        .child("New Sentence"),
+                )
+                .child(
+                    div()
+                        .id("wiz-typing-skip-btn")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .text_xs()
+                        .text_color(theme::text_dim())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reset_typing_test();
+                            app.set_wizard_step(WizardStep::CaptureSpeech);
+                            cx.notify();
+                        }))
+                        .child("Skip Typing Test →"),
+                ),
+        )
+        .when_some(app.typing_report.clone(), |d, rep| {
+            d.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(theme::green_soft())
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::GREEN_HEX, 90))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(badge("Captured!", theme::green(), theme::base_bg()))
+                    .child(metric_chip("Key Click 95th %", format!("{:.1} dB", rep.p95_click_db)))
+                    .child(metric_chip("Peak", format!("{:.1} dB", rep.peak_db)))
+                    .child(metric_chip("Duration", format!("{:.1}s", rep.duration_secs))),
+            )
+        })
+        .into_any_element()
+}
+
 fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
     let rec = app.recording_speech;
     let has_buf = app.speech_buffer.is_some();
@@ -712,7 +934,7 @@ fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
             div()
                 .text_base()
                 .font_weight(gpui::FontWeight::BOLD)
-                .child("Step 2c: Record Calibration Phrase"),
+                .child("Step 2d: Record Calibration Phrase"),
         )
         .child(
             div()
@@ -776,30 +998,44 @@ fn insight_banner(app: &MagicMicApp, stages: &[StageId]) -> Option<AnyElement> {
         return None;
     }
     let mut box_el = div()
-        .p(px(10.0))
+        .p(px(11.0))
         .rounded(theme::CONTROL_RADIUS)
         .bg(theme::accent_cyan_soft())
         .border_1()
-        .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 90))
+        .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 95))
         .flex()
         .flex_col()
-        .gap(px(4.0));
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::accent_cyan())
+                .child("AUTO-CALCULATED FROM YOUR CAPTURE"),
+        );
     for ins in matched {
         box_el = box_el.child(
             div()
                 .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(badge(ins.stage.display_name(), theme::accent_cyan(), theme::base_bg()))
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(ins.headline.clone()),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge(ins.stage.display_name(), theme::accent_cyan(), theme::base_bg()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(ins.headline.clone()),
+                        ),
                 )
                 .child(
                     div()
+                        .pl(px(2.0))
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child(ins.detail.clone()),
@@ -1037,21 +1273,37 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
         )
         .child(
             div()
-                .id("wiz-save-activate-btn")
-                .self_start()
-                .px(px(16.0))
-                .py(px(9.0))
-                .rounded(theme::CONTROL_RADIUS)
-                .bg(theme::green())
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::base_bg())
-                .cursor_pointer()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.finish_wizard_and_save();
-                    cx.notify();
-                }))
-                .child("Save & Activate Profile"),
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .id("wiz-save-activate-btn")
+                        .px(px(18.0))
+                        .py(px(9.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::green())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.finish_wizard_and_save();
+                            cx.notify();
+                        }))
+                        .child("Apply"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_dim())
+                        .child(format!(
+                            "Settings stored locally at {}",
+                            UserProfile::default_path()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|_| "%APPDATA%\\MagicMic\\profile.toml".to_string())
+                        )),
+                ),
         )
         .into_any_element()
 }
@@ -1165,7 +1417,7 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                     app.finish_wizard_and_save();
                     cx.notify();
                 }))
-                .child("Save & Activate")
+                .child("Apply")
         } else {
             div()
                 .id("wiz-next-btn")

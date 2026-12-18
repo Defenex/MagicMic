@@ -101,6 +101,7 @@ impl AiBackendPreference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaxineStatus {
     Available { dll_path: String },
+    LoadFailed { dll_path: String, error: String },
     RedistributableMissingOnRtx,
     UnsupportedOrNotFound { reason: String },
 }
@@ -524,6 +525,68 @@ impl ChainParams {
         self.overrides.set(stage, false);
         self.apply_simple_controls();
     }
+
+    /// Compares all effect parameters (ignoring `master_bypass`) within float tolerance
+    /// for reliable unsaved-changes tracking on the dashboard.
+    pub fn approx_eq_effects(&self, other: &Self) -> bool {
+        const EPS: f32 = 1e-4;
+        let eq_f = |a: f32, b: f32| (a - b).abs() <= EPS;
+
+        eq_f(self.simple.denoise_strength, other.simple.denoise_strength)
+            && eq_f(self.simple.dereverb_strength, other.simple.dereverb_strength)
+            && eq_f(self.simple.gate_sensitivity, other.simple.gate_sensitivity)
+            && eq_f(self.simple.eq_warmth, other.simple.eq_warmth)
+            && eq_f(self.simple.eq_clarity, other.simple.eq_clarity)
+            && eq_f(self.simple.eq_brightness, other.simple.eq_brightness)
+            && eq_f(self.simple.deess_amount, other.simple.deess_amount)
+            && eq_f(self.simple.comp_evenness, other.simple.comp_evenness)
+            && eq_f(self.simple.output_gain_db, other.simple.output_gain_db)
+            && self.advanced.hpf.enabled == other.advanced.hpf.enabled
+            && eq_f(self.advanced.hpf.cutoff_hz, other.advanced.hpf.cutoff_hz)
+            && self.advanced.hpf.order == other.advanced.hpf.order
+            && self.advanced.ai.enabled == other.advanced.ai.enabled
+            && eq_f(self.advanced.ai.denoise_strength, other.advanced.ai.denoise_strength)
+            && eq_f(self.advanced.ai.dereverb_strength, other.advanced.ai.dereverb_strength)
+            && self.advanced.ai.preference == other.advanced.ai.preference
+            && self.advanced.gate.enabled == other.advanced.gate.enabled
+            && eq_f(self.advanced.gate.open_threshold_db, other.advanced.gate.open_threshold_db)
+            && eq_f(self.advanced.gate.close_threshold_db, other.advanced.gate.close_threshold_db)
+            && eq_f(self.advanced.gate.attack_ms, other.advanced.gate.attack_ms)
+            && eq_f(self.advanced.gate.hold_ms, other.advanced.gate.hold_ms)
+            && eq_f(self.advanced.gate.release_ms, other.advanced.gate.release_ms)
+            && eq_f(self.advanced.gate.range_db, other.advanced.gate.range_db)
+            && self.advanced.eq.enabled == other.advanced.eq.enabled
+            && self.advanced.eq.bands.iter().zip(other.advanced.eq.bands.iter()).all(|(a, b)| {
+                a.kind == b.kind
+                    && eq_f(a.freq_hz, b.freq_hz)
+                    && eq_f(a.gain_db, b.gain_db)
+                    && eq_f(a.q, b.q)
+            })
+            && self.advanced.deesser.enabled == other.advanced.deesser.enabled
+            && eq_f(self.advanced.deesser.center_hz, other.advanced.deesser.center_hz)
+            && eq_f(self.advanced.deesser.q, other.advanced.deesser.q)
+            && eq_f(self.advanced.deesser.threshold_db, other.advanced.deesser.threshold_db)
+            && eq_f(self.advanced.deesser.max_cut_db, other.advanced.deesser.max_cut_db)
+            && eq_f(self.advanced.deesser.attack_ms, other.advanced.deesser.attack_ms)
+            && eq_f(self.advanced.deesser.release_ms, other.advanced.deesser.release_ms)
+            && self.advanced.compressor.enabled == other.advanced.compressor.enabled
+            && eq_f(self.advanced.compressor.threshold_db, other.advanced.compressor.threshold_db)
+            && eq_f(self.advanced.compressor.ratio, other.advanced.compressor.ratio)
+            && eq_f(self.advanced.compressor.knee_db, other.advanced.compressor.knee_db)
+            && eq_f(self.advanced.compressor.attack_ms, other.advanced.compressor.attack_ms)
+            && eq_f(self.advanced.compressor.release_ms, other.advanced.compressor.release_ms)
+            && eq_f(self.advanced.compressor.makeup_gain_db, other.advanced.compressor.makeup_gain_db)
+            && self.advanced.limiter.enabled == other.advanced.limiter.enabled
+            && eq_f(self.advanced.limiter.ceiling_db, other.advanced.limiter.ceiling_db)
+            && eq_f(self.advanced.limiter.release_ms, other.advanced.limiter.release_ms)
+            && self.eq_baseline_gains_db
+                .iter()
+                .zip(other.eq_baseline_gains_db.iter())
+                .all(|(a, b)| eq_f(*a, *b))
+            && eq_f(self.gate_baseline_open_db, other.gate_baseline_open_db)
+            && eq_f(self.comp_baseline_threshold_db, other.comp_baseline_threshold_db)
+            && self.overrides == other.overrides
+    }
 }
 
 #[cfg(test)]
@@ -575,5 +638,19 @@ mod tests {
 
         params.reset_stage_override(StageId::Eq);
         assert!(params.advanced.eq.bands[0].gain_db < 0.0);
+    }
+
+    #[test]
+    fn approx_eq_effects_ignores_master_bypass_and_detects_changes() {
+        let a = ChainParams::default();
+        let mut b = a.clone();
+        b.master_bypass = true;
+        assert!(a.approx_eq_effects(&b));
+
+        b.simple.denoise_strength += 0.00005;
+        assert!(a.approx_eq_effects(&b));
+
+        b.simple.denoise_strength += 0.05;
+        assert!(!a.approx_eq_effects(&b));
     }
 }

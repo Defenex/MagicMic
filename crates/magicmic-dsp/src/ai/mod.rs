@@ -73,7 +73,7 @@ pub fn create_enhancer(
 
     match preference {
         AiBackendPreference::Auto | AiBackendPreference::NvidiaMaxine => {
-            if maxine_status.is_available() {
+            if let MaxineStatus::Available { dll_path } = &maxine_status {
                 match NvidiaMaxineEnhancer::try_new(denoise_strength, dereverb_strength) {
                     Ok(mut maxine) => {
                         let _ = maxine.configure(denoise_strength, dereverb_strength);
@@ -81,7 +81,17 @@ pub fn create_enhancer(
                         return (Box::new(maxine), maxine_status);
                     }
                     Err(e) => {
-                        warn!("NVIDIA Maxine load failed, falling back to DeepFilterNet CPU: {e}");
+                        let err_str = e.to_string();
+                        warn!("NVIDIA Maxine load failed, falling back to DeepFilterNet CPU: {err_str}");
+                        let mut df = DeepFilterEnhancer::new_lazy();
+                        let _ = df.configure(denoise_strength, dereverb_strength);
+                        return (
+                            Box::new(df),
+                            MaxineStatus::LoadFailed {
+                                dll_path: dll_path.clone(),
+                                error: err_str,
+                            },
+                        );
                     }
                 }
             } else if preference == AiBackendPreference::NvidiaMaxine {

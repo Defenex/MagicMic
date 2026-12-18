@@ -7,8 +7,8 @@ use magicmic_audio::{
     discover_devices,
 };
 use magicmic_calibration::{
-    CalibrationResult, GainCheckReport, SilenceReport, SpeechReport, analyze_gain_check,
-    analyze_silence, analyze_speech, calibrate_chain,
+    CalibrationResult, GainCheckReport, SilenceReport, SpeechReport, TYPING_PROMPTS, TypingReport,
+    analyze_gain_check, analyze_silence, analyze_speech, analyze_typing, calibrate_chain_with_typing,
 };
 use magicmic_core::{
     AiBackendPreference, AuditionTap, ChainParams, HardwareCatalog, HardwareSelection,
@@ -35,10 +35,17 @@ pub enum PopoverKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCloseAction {
+    HideToTray,
+    QuitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
     Hardware,
     CaptureGain,
     CaptureSilence,
+    CaptureTyping,
     CaptureSpeech,
     TuneNoise,
     TuneGate,
@@ -52,7 +59,8 @@ impl WizardStep {
         match self {
             WizardStep::Hardware => WizardStep::CaptureGain,
             WizardStep::CaptureGain => WizardStep::CaptureSilence,
-            WizardStep::CaptureSilence => WizardStep::CaptureSpeech,
+            WizardStep::CaptureSilence => WizardStep::CaptureTyping,
+            WizardStep::CaptureTyping => WizardStep::CaptureSpeech,
             WizardStep::CaptureSpeech => WizardStep::TuneNoise,
             WizardStep::TuneNoise => WizardStep::TuneGate,
             WizardStep::TuneGate => WizardStep::TuneEqDeEsser,
@@ -67,7 +75,8 @@ impl WizardStep {
             WizardStep::Hardware => WizardStep::Hardware,
             WizardStep::CaptureGain => WizardStep::Hardware,
             WizardStep::CaptureSilence => WizardStep::CaptureGain,
-            WizardStep::CaptureSpeech => WizardStep::CaptureSilence,
+            WizardStep::CaptureTyping => WizardStep::CaptureSilence,
+            WizardStep::CaptureSpeech => WizardStep::CaptureTyping,
             WizardStep::TuneNoise => WizardStep::CaptureSpeech,
             WizardStep::TuneGate => WizardStep::TuneNoise,
             WizardStep::TuneEqDeEsser => WizardStep::TuneGate,
@@ -80,7 +89,10 @@ impl WizardStep {
     pub fn stepper_index(self) -> usize {
         match self {
             WizardStep::Hardware => 0,
-            WizardStep::CaptureGain | WizardStep::CaptureSilence | WizardStep::CaptureSpeech => 1,
+            WizardStep::CaptureGain
+            | WizardStep::CaptureSilence
+            | WizardStep::CaptureTyping
+            | WizardStep::CaptureSpeech => 1,
             WizardStep::TuneNoise => 2,
             WizardStep::TuneGate => 3,
             WizardStep::TuneEqDeEsser => 4,
@@ -105,12 +117,13 @@ impl WizardStep {
             WizardStep::Hardware => "1. Hardware Selection",
             WizardStep::CaptureGain => "2a. Gain Check",
             WizardStep::CaptureSilence => "2b. Room Silence Capture (4s)",
-            WizardStep::CaptureSpeech => "2c. Speech Phrase Capture",
+            WizardStep::CaptureTyping => "2c. Keyboard Typing Test",
+            WizardStep::CaptureSpeech => "2d. Speech Phrase Capture",
             WizardStep::TuneNoise => "3. Noise & Room Echo",
             WizardStep::TuneGate => "4. Noise Gate",
             WizardStep::TuneEqDeEsser => "5. Voice EQ & De-Esser",
             WizardStep::TuneCompressor => "6. Compressor & Limiter",
-            WizardStep::Finish => "Finish — Save & Activate",
+            WizardStep::Finish => "Finish — Apply Setup",
         }
     }
 }
@@ -256,6 +269,11 @@ pub struct MagicMicApp {
     pub expanded: ExpandedCards,
     pub status_toast: Option<(String, Instant)>,
 
+    // Unsaved changes / close confirmation state
+    pub saved_chain: ChainParams,
+    pub pending_close_action: Option<PendingCloseAction>,
+    pub allow_close_without_prompt: bool,
+
     // Slider drag state
     pub active_drag: Option<ActiveDrag>,
     pub slider_bounds: HashMap<SliderKey, Rc<Cell<Bounds<Pixels>>>>,
@@ -274,6 +292,12 @@ pub struct MagicMicApp {
     pub recording_silence: bool,
     pub silence_started_at: Option<Instant>,
     pub silence_report: Option<SilenceReport>,
+    pub typing_prompt_index: usize,
+    pub typing_input: String,
+    pub typing_active: bool,
+    pub typing_started_at: Option<Instant>,
+    pub typing_finished_at: Option<Instant>,
+    pub typing_report: Option<TypingReport>,
     pub recording_speech: bool,
     pub speech_started_at: Option<Instant>,
     pub speech_buffer: Option<Arc<Vec<f32>>>,
@@ -305,6 +329,7 @@ impl MagicMicApp {
         let initial_hardware = profile.hardware.clone();
         let baseline = catalog.compute_baseline(&initial_hardware);
         let engine_status = engine.status();
+        let saved_chain = profile.chain.clone();
         let draft = profile.chain.clone();
         let now = Instant::now();
 
@@ -327,6 +352,10 @@ impl MagicMicApp {
             expanded: ExpandedCards::default(),
             status_toast: None,
 
+            saved_chain,
+            pending_close_action: None,
+            allow_close_without_prompt: false,
+
             active_drag: None,
             slider_bounds: HashMap::new(),
 
@@ -342,6 +371,12 @@ impl MagicMicApp {
             recording_silence: false,
             silence_started_at: None,
             silence_report: None,
+            typing_prompt_index: 0,
+            typing_input: String::new(),
+            typing_active: false,
+            typing_started_at: None,
+            typing_finished_at: None,
+            typing_report: None,
             recording_speech: false,
             speech_started_at: None,
             speech_buffer: None,
@@ -457,11 +492,66 @@ impl MagicMicApp {
             .set_bypass_checked(self.profile.chain.master_bypass);
     }
 
+    pub fn has_unsaved_changes(&self) -> bool {
+        !self.profile.chain.approx_eq_effects(&self.saved_chain)
+    }
+
     pub fn save_profile(&mut self) {
         if let Err(err) = self.profile.save() {
             tracing::warn!("Failed to save profile: {err}");
-            self.set_toast(format!("Could not save profile: {err}"));
+            self.set_toast(format!("Could not save settings: {err}"));
         }
+    }
+
+    /// Saves ONLY metadata/device/bypass changes to disk while keeping any unsaved
+    /// dashboard effect tweaks untouched inside the saved file.
+    pub fn save_profile_metadata_only(&mut self) {
+        let mut to_save = self.profile.clone();
+        to_save.chain = self.saved_chain.clone();
+        to_save.chain.master_bypass = self.profile.chain.master_bypass;
+        if let Err(err) = to_save.save() {
+            tracing::warn!("Failed to save settings: {err}");
+            self.set_toast(format!("Could not save settings: {err}"));
+        }
+    }
+
+    pub fn save_dashboard_changes(&mut self) {
+        self.saved_chain = self.profile.chain.clone();
+        self.profile.ai_preference = self.profile.chain.advanced.ai.preference;
+        self.save_profile();
+        self.set_toast("Changes saved");
+    }
+
+    pub fn revert_unsaved_changes(&mut self) {
+        let bypass = self.profile.chain.master_bypass;
+        self.profile.chain = self.saved_chain.clone();
+        self.profile.chain.master_bypass = bypass;
+        self.profile.ai_preference = self.profile.chain.advanced.ai.preference;
+        self.push_params_to_engine();
+        self.set_toast("Reverted unsaved changes");
+    }
+
+    pub fn reset_to_calibrated_setup(&mut self) {
+        if let Some(cal) = self.profile.calibrated_chain.clone() {
+            let bypass = self.profile.chain.master_bypass;
+            let pref = self.profile.chain.advanced.ai.preference;
+            self.profile.chain = cal;
+            self.profile.chain.master_bypass = bypass;
+            self.profile.chain.advanced.ai.preference = pref;
+            self.push_params_to_engine();
+            self.set_toast("Loaded calibrated setup values (click Save to keep)");
+        }
+    }
+
+    pub fn reset_to_hardware_baseline(&mut self) {
+        let bypass = self.profile.chain.master_bypass;
+        let pref = self.profile.chain.advanced.ai.preference;
+        let baseline = self.catalog.compute_baseline(&self.profile.hardware);
+        self.profile.chain = baseline.params;
+        self.profile.chain.master_bypass = bypass;
+        self.profile.chain.advanced.ai.preference = pref;
+        self.push_params_to_engine();
+        self.set_toast("Loaded mic baseline preset (click Save to keep)");
     }
 
     pub fn rescan_devices(&mut self) {
@@ -542,7 +632,7 @@ impl MagicMicApp {
         self.engine.update_params(self.profile.chain.clone());
         self.tray
             .set_bypass_checked(self.profile.chain.master_bypass);
-        self.save_profile();
+        self.save_profile_metadata_only();
     }
 
     pub fn toggle_live_monitor(&mut self) {
@@ -554,11 +644,13 @@ impl MagicMicApp {
     }
 
     pub fn set_ai_preference(&mut self, pref: AiBackendPreference) {
-        self.profile.ai_preference = pref;
         self.profile.chain.advanced.ai.preference = pref;
         self.wizard_chain_draft.advanced.ai.preference = pref;
+        if self.screen == AppScreen::Wizard {
+            self.profile.ai_preference = pref;
+        }
         self.push_params_to_engine();
-        self.save_profile();
+        self.engine_status = self.engine.status();
     }
 
     pub fn toggle_start_with_windows(&mut self) {
@@ -607,6 +699,11 @@ impl MagicMicApp {
         self.gain_checking = false;
         self.gain_report = None;
         self.recording_silence = false;
+        self.typing_input.clear();
+        self.typing_active = false;
+        self.typing_started_at = None;
+        self.typing_finished_at = None;
+        self.typing_report = None;
         self.recording_speech = false;
         self.audition_playing = false;
         self.eq_taste = EqTasteChoice::Calibrated;
@@ -625,12 +722,15 @@ impl MagicMicApp {
         self.profile.hardware = self.wizard_hardware.clone();
         self.profile.chain = self.wizard_chain_draft.clone();
         self.profile.chain.master_bypass = false;
+        self.profile.calibrated_chain = Some(self.profile.chain.clone());
+        self.profile.ai_preference = self.profile.chain.advanced.ai.preference;
         self.profile.calibration_completed = true;
+        self.saved_chain = self.profile.chain.clone();
         self.screen = AppScreen::Dashboard;
         self.engine.update_params(self.profile.chain.clone());
         self.tray.set_bypass_checked(false);
         self.save_profile();
-        self.set_toast("Calibration saved & activated");
+        self.set_toast("Setup applied & saved");
     }
 
     fn stop_all_capture_and_audition(&mut self) {
@@ -648,6 +748,7 @@ impl MagicMicApp {
             .try_send(EngineCommand::SetAuditionEqAbOverride(None));
         self.gain_checking = false;
         self.recording_silence = false;
+        self.typing_active = false;
         self.recording_speech = false;
         self.audition_playing = false;
         self.audition_started_at = None;
@@ -843,13 +944,125 @@ impl MagicMicApp {
         }
     }
 
+    pub fn current_typing_prompt(&self) -> &'static str {
+        TYPING_PROMPTS[self.typing_prompt_index % TYPING_PROMPTS.len()]
+    }
+
+    pub fn reset_typing_test(&mut self) {
+        self.typing_input.clear();
+        self.typing_active = false;
+        self.typing_started_at = None;
+        self.typing_finished_at = None;
+        self.typing_report = None;
+        let _ = self
+            .engine
+            .commands
+            .try_send(EngineCommand::SetCaptureMode(CaptureMode::Idle));
+    }
+
+    pub fn cycle_typing_prompt(&mut self) {
+        self.typing_prompt_index = (self.typing_prompt_index + 1) % TYPING_PROMPTS.len();
+        self.reset_typing_test();
+    }
+
+    pub fn start_typing_test(&mut self) {
+        self.typing_input.clear();
+        self.typing_active = true;
+        self.typing_started_at = Some(Instant::now());
+        self.typing_finished_at = None;
+        self.typing_report = None;
+        let _ = self
+            .engine
+            .commands
+            .try_send(EngineCommand::SetCaptureMode(CaptureMode::RecordingTyping));
+    }
+
+    pub fn handle_typing_char(&mut self, ch: char) {
+        if !self.typing_active && self.typing_finished_at.is_none() {
+            self.start_typing_test();
+        }
+        if !self.typing_active {
+            return;
+        }
+        let target_len = self.current_typing_prompt().chars().count();
+        if self.typing_input.chars().count() < target_len {
+            self.typing_input.push(ch);
+        }
+        if self.typing_input.chars().count() >= target_len {
+            self.finish_typing_test();
+        }
+    }
+
+    pub fn handle_typing_backspace(&mut self) {
+        if self.typing_active {
+            self.typing_input.pop();
+        }
+    }
+
+    pub fn finish_typing_test(&mut self) {
+        if !self.typing_active {
+            return;
+        }
+        self.typing_active = false;
+        self.typing_finished_at = Some(Instant::now());
+        let _ = self
+            .engine
+            .commands
+            .try_send(EngineCommand::SetCaptureMode(CaptureMode::Idle));
+        let buf = self.take_captured_buffer_now();
+        let silence = self
+            .silence_report
+            .clone()
+            .unwrap_or_else(|| analyze_silence(&[]));
+        self.typing_report = Some(analyze_typing(&buf, &silence));
+    }
+
+    pub fn typing_wpm(&self) -> f32 {
+        let Some(started) = self.typing_started_at else {
+            return 0.0;
+        };
+        let elapsed = self
+            .typing_finished_at
+            .unwrap_or_else(Instant::now)
+            .duration_since(started)
+            .as_secs_f32()
+            .max(0.25);
+        let chars = self.typing_input.chars().count() as f32;
+        (chars / 5.0) / (elapsed / 60.0)
+    }
+
+    pub fn typing_accuracy(&self) -> f32 {
+        if self.typing_input.is_empty() {
+            return 100.0;
+        }
+        let prompt = self.current_typing_prompt();
+        let mut total = 0usize;
+        let mut correct = 0usize;
+        for (typed, expected) in self.typing_input.chars().zip(prompt.chars()) {
+            total += 1;
+            if typed == expected {
+                correct += 1;
+            }
+        }
+        if total == 0 {
+            100.0
+        } else {
+            (correct as f32 / total as f32) * 100.0
+        }
+    }
+
     fn apply_speech_buffer(&mut self, buf: Vec<f32>) {
         let silence = self
             .silence_report
             .clone()
             .unwrap_or_else(|| analyze_silence(&[]));
         let speech = analyze_speech(&buf, &silence);
-        let cal = calibrate_chain(&self.wizard_chain_draft, &silence, &speech);
+        let cal = calibrate_chain_with_typing(
+            &self.wizard_chain_draft,
+            &silence,
+            self.typing_report.as_ref(),
+            &speech,
+        );
 
         self.speech_waveform = Arc::new(downsample_waveform(&buf, 96));
         let arc_buf = Arc::new(buf);
@@ -874,9 +1087,6 @@ impl MagicMicApp {
         p.simple.eq_brightness = 0.0;
         p.reset_stage_override(StageId::Eq);
         self.push_params_to_engine();
-        if self.screen == AppScreen::Dashboard {
-            self.save_profile();
-        }
     }
 
     pub fn apply_slider_norm(&mut self, key: SliderKey, norm: f32) {
@@ -1091,6 +1301,7 @@ mod tests {
             WizardStep::Hardware,
             WizardStep::CaptureGain,
             WizardStep::CaptureSilence,
+            WizardStep::CaptureTyping,
             WizardStep::CaptureSpeech,
             WizardStep::TuneNoise,
             WizardStep::TuneGate,
@@ -1108,6 +1319,7 @@ mod tests {
         assert_eq!(WizardStep::Hardware.prev(), WizardStep::Hardware);
         assert_eq!(WizardStep::CaptureGain.stepper_index(), 1);
         assert_eq!(WizardStep::CaptureSilence.stepper_index(), 1);
+        assert_eq!(WizardStep::CaptureTyping.stepper_index(), 1);
         assert_eq!(WizardStep::CaptureSpeech.stepper_index(), 1);
         assert!(!WizardStep::Hardware.has_audition_bar());
         assert!(WizardStep::TuneEqDeEsser.has_audition_bar());
