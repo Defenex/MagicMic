@@ -1,5 +1,5 @@
 use crate::components::{
-    badge, eq_curve_canvas, level_meter, segmented_control, waveform_bar,
+    TooltipExt, badge, eq_curve_canvas, level_meter, segmented_control, waveform_bar,
 };
 use crate::state::{AuditionChoice, EqTasteChoice, MagicMicApp, SliderKey, WizardStep};
 use crate::theme;
@@ -165,6 +165,7 @@ fn render_wizard_header(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                             .text_xs()
                             .text_color(theme::accent_cyan())
                             .cursor_pointer()
+                            .text_tooltip("Return to the Review & Apply summary screen with your current fine-tune adjustments.")
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.set_wizard_step(WizardStep::Finish);
                                 cx.notify();
@@ -185,6 +186,7 @@ fn render_wizard_header(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                         .text_color(theme::text_muted())
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme::text_primary()))
+                        .text_tooltip("Leave Guided Setup without overwriting your saved dashboard settings.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.cancel_wizard();
                             cx.notify();
@@ -216,6 +218,13 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
         let is_suggested = suggested_id.as_deref() == Some(mic.id.as_str());
         let mic_id = mic.id.clone();
         let arch = mic.archetype;
+        let mic_tooltip = mic.note.clone().unwrap_or_else(|| {
+            format!(
+                "Apply tailored starting EQ and noise settings for {} ({}).",
+                mic.name,
+                mic.category.display_name()
+            )
+        });
         mic_grid = mic_grid.child(
             div()
                 .id(SharedString::from(format!("wiz-mic-{i}")))
@@ -238,6 +247,7 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .text_tooltip(mic_tooltip)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.select_wizard_mic(Some(mic_id.clone()), arch);
                     cx.notify();
@@ -273,6 +283,11 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
     let mut arch_row = div().flex().gap(px(8.0));
     for (i, &arch) in MicArchetype::ALL.iter().enumerate() {
         let active = selected_mic_id.is_none() && selected_arch == arch;
+        let arch_tooltip = app
+            .catalog
+            .archetype_entry(arch)
+            .map(|a| a.description.clone())
+            .unwrap_or_else(|| format!("Use general starting settings for {}.", arch.display_name()));
         arch_row = arch_row.child(
             div()
                 .id(SharedString::from(format!("wiz-arch-{i}")))
@@ -299,6 +314,7 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                 } else {
                     theme::text_primary()
                 })
+                .text_tooltip(arch_tooltip)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.select_wizard_mic(None, arch);
                     cx.notify();
@@ -366,11 +382,16 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                         }))
                         .child(
                             div()
+                                .id("wiz-mic-search-input")
+                                .flex_1()
                                 .text_xs()
                                 .text_color(if search_query.is_empty() {
                                     theme::text_dim()
                                 } else {
                                     theme::text_primary()
+                                })
+                                .when(!search_focused, |d| {
+                                    d.text_tooltip("Click and type a microphone brand or model name to filter presets. Press Esc to clear.")
                                 })
                                 .child(if search_query.is_empty() {
                                     "Click & type to filter mics (e.g. Shure, Wave, Yeti, Rode)..."
@@ -386,6 +407,7 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .cursor_pointer()
+                                    .text_tooltip("Clear the search filter and show all microphones.")
                                     .on_click(cx.listener(|app, _, _, cx| {
                                         app.mic_search_query.clear();
                                         cx.notify();
@@ -444,6 +466,12 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                                 InterfaceKind::XlrPro.short_label(),
                             ],
                             iface_idx,
+                            &[
+                                InterfaceKind::UsbDirect.description(),
+                                InterfaceKind::Motherboard35mm.description(),
+                                InterfaceKind::XlrEntry.description(),
+                                InterfaceKind::XlrPro.description(),
+                            ],
                             cx.listener(|app, idx: &usize, _, cx| {
                                 let kind = match *idx {
                                     0 => InterfaceKind::UsbDirect,
@@ -487,6 +515,7 @@ fn render_step_hardware(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
                         } else {
                             theme::text_muted()
                         })
+                        .text_tooltip("Enable if you use an inline gain booster (like a Cloudlifter CL-1 or FetHead) between your XLR mic and interface.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_wizard_inline_preamp();
                             cx.notify();
@@ -553,13 +582,17 @@ fn render_step_capture_gain(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                 .text_color(theme::text_muted())
                 .child("Speak at your normal Discord / call volume for a few seconds. Anywhere between -36 dB and -14 dB RMS (with peaks below -1.5 dB) works great—no studio shouting needed!"),
         )
-        .child(level_meter(
-            "LIVE MICROPHONE INPUT",
-            m.input_rms_db,
-            m.input_peak_db,
-            app.input_peak_hold_db,
-            None,
-        ))
+        .child(
+            level_meter(
+                "LIVE MICROPHONE INPUT",
+                m.input_rms_db,
+                m.input_peak_db,
+                app.input_peak_hold_db,
+                None,
+            )
+            .id("wiz-gain-meter")
+            .text_tooltip("Live raw mic loudness. Aim for steady green/yellow while talking and keep peaks out of the red."),
+        )
         .child(
             div()
                 .flex()
@@ -576,6 +609,11 @@ fn render_step_capture_gain(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::base_bg())
                         .cursor_pointer()
+                        .text_tooltip(if checking {
+                            "Stop listening and analyze your speaking volume and headroom."
+                        } else {
+                            "Listen while you speak normally for a few seconds to check if your mic gain is too quiet, optimal, or clipping."
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_gain_check();
                             cx.notify();
@@ -609,8 +647,10 @@ fn render_step_capture_gain(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                             .child(badge(label, fg, bg))
                             .child(
                                 div()
+                                    .id("wiz-gain-metrics")
                                     .text_xs()
                                     .text_color(theme::text_primary())
+                                    .text_tooltip("RMS is average speaking volume, Peak is the loudest spike (stay below 0 dBFS to avoid clipping), and Suggested delta is the recommended mic gain adjustment.")
                                     .child(format!(
                                         "RMS {:.1} dBFS  •  Peak {:.1} dBFS  •  Suggested delta {:+.1} dB",
                                         report.rms_db, report.peak_db, report.suggested_delta_db
@@ -697,6 +737,11 @@ fn render_step_capture_silence(app: &MagicMicApp, cx: &mut Context<MagicMicApp>)
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::base_bg())
                         .cursor_pointer()
+                        .text_tooltip(if rec {
+                            "Stop early and analyze the room silence captured so far."
+                        } else {
+                            "Record 4 seconds of quiet room noise so MagicMic can measure fan noise, hum, and hiss."
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             if app.recording_silence {
                                 app.finish_silence_capture();
@@ -722,10 +767,26 @@ fn render_step_capture_silence(app: &MagicMicApp, cx: &mut Context<MagicMicApp>)
                     .bg(theme::elevated_bg())
                     .flex()
                     .gap(px(16.0))
-                    .child(metric_chip("Noise Floor RMS", format!("{:.1} dB", rep.rms_db)))
-                    .child(metric_chip("AC Hum Ratio", format!("{:.0}%", rep.hum_ratio * 100.0)))
-                    .child(metric_chip("Rumble (<100 Hz)", format!("{:.0}%", rep.rumble_ratio * 100.0)))
-                    .child(metric_chip("Hiss (>4 kHz)", format!("{:.0}%", rep.hiss_ratio * 100.0))),
+                    .child(
+                        metric_chip("Noise Floor RMS", format!("{:.1} dB", rep.rms_db))
+                            .id("wiz-sil-rms")
+                            .text_tooltip("Average loudness of your quiet room. Lower (more negative) means a quieter room and mic."),
+                    )
+                    .child(
+                        metric_chip("AC Hum Ratio", format!("{:.0}%", rep.hum_ratio * 100.0))
+                            .id("wiz-sil-hum")
+                            .text_tooltip("Share of room noise coming from electrical 50/60 Hz hum (power supplies, grounding, or lights)."),
+                    )
+                    .child(
+                        metric_chip("Rumble (<100 Hz)", format!("{:.0}%", rep.rumble_ratio * 100.0))
+                            .id("wiz-sil-rumble")
+                            .text_tooltip("Low-frequency noise below 100 Hz (PC fans, AC vents, desk bumps) removed by the High-Pass Filter."),
+                    )
+                    .child(
+                        metric_chip("Hiss (>4 kHz)", format!("{:.0}%", rep.hiss_ratio * 100.0))
+                            .id("wiz-sil-hiss")
+                            .text_tooltip("High-frequency hiss above 4 kHz (preamp self-noise or air noise) cleaned up by AI denoise."),
+                    ),
             )
         })
         .into_any_element()
@@ -852,13 +913,17 @@ fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                 .child(
                     div()
                         .flex_1()
-                        .child(level_meter(
-                            "KEYBOARD CLICK LEVEL",
-                            m.input_rms_db,
-                            m.input_peak_db,
-                            app.input_peak_hold_db,
-                            None,
-                        )),
+                        .child(
+                            level_meter(
+                                "KEYBOARD CLICK LEVEL",
+                                m.input_rms_db,
+                                m.input_peak_db,
+                                app.input_peak_hold_db,
+                                None,
+                            )
+                            .id("wiz-typing-meter")
+                            .text_tooltip("Shows how loudly your microphone picks up keystrokes while you type."),
+                        ),
                 ),
         )
         .child(
@@ -878,6 +943,7 @@ fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                         .text_xs()
                         .text_color(theme::text_primary())
                         .cursor_pointer()
+                        .text_tooltip("Clear your typed progress and start this keyboard noise test over.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.reset_typing_test();
                             cx.notify();
@@ -896,6 +962,7 @@ fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                         .text_xs()
                         .text_color(theme::text_muted())
                         .cursor_pointer()
+                        .text_tooltip("Switch to a different practice sentence and restart the typing test.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.cycle_typing_prompt();
                             cx.notify();
@@ -912,6 +979,7 @@ fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                         .text_xs()
                         .text_color(theme::text_dim())
                         .cursor_pointer()
+                        .text_tooltip("Skip measuring keyboard noise and continue straight to the speech recording step.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.reset_typing_test();
                             app.set_wizard_step(WizardStep::CaptureSpeech);
@@ -932,8 +1000,16 @@ fn render_step_capture_typing(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                     .items_center()
                     .gap(px(16.0))
                     .child(badge("Captured!", theme::green(), theme::base_bg()))
-                    .child(metric_chip("Key Click 95th %", format!("{:.1} dB", rep.p95_click_db)))
-                    .child(metric_chip("Peak", format!("{:.1} dB", rep.peak_db)))
+                    .child(
+                        metric_chip("Key Click 95th %", format!("{:.1} dB", rep.p95_click_db))
+                            .id("wiz-type-p95")
+                            .text_tooltip("Loudness of your louder keystrokes (95th percentile). Used to keep the Noise Gate closed while you type."),
+                    )
+                    .child(
+                        metric_chip("Peak", format!("{:.1} dB", rep.peak_db))
+                            .id("wiz-type-peak")
+                            .text_tooltip("Loudest single keystroke spike recorded during the typing test."),
+                    )
                     .child(metric_chip("Duration", format!("{:.1}s", rep.duration_secs))),
             )
         })
@@ -970,7 +1046,17 @@ fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                 .text_color(theme::text_primary())
                 .child(format!("\"{CALIBRATION_PHRASE}\"")),
         )
-        .child(waveform_bar(app.speech_waveform.clone(), if has_buf { 1.0 } else { 0.0 }, 74.0))
+        .child(
+            div()
+                .id("wiz-speech-waveform")
+                .w_full()
+                .text_tooltip("Waveform of your recorded calibration phrase used for voice analysis and A/B auditioning.")
+                .child(waveform_bar(
+                    app.speech_waveform.clone(),
+                    if has_buf { 1.0 } else { 0.0 },
+                    74.0,
+                )),
+        )
         .child(
             div()
                 .flex()
@@ -987,6 +1073,11 @@ fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::base_bg())
                         .cursor_pointer()
+                        .text_tooltip(if rec {
+                            "Finish recording and automatically calibrate your voice effects from this sample."
+                        } else {
+                            "Record yourself reading the phrase above at your normal speaking volume to auto-tune your voice chain."
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_speech_capture();
                             cx.notify();
@@ -1002,8 +1093,10 @@ fn render_step_capture_speech(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) 
                 .when_some(app.speech_report.clone(), |d, rep| {
                     d.child(
                         div()
+                            .id("wiz-speech-report")
                             .text_xs()
                             .text_color(theme::green())
+                            .text_tooltip("Active RMS is your average speaking volume; SNR (Signal-to-Noise Ratio) measures how much louder your voice is than room noise (higher is cleaner).")
                             .child(format!(
                                 "Analyzed {:.1}s  •  Active RMS {:.1} dB  •  SNR {:.1} dB",
                                 rep.duration_secs, rep.active_rms_db, rep.snr_db
@@ -1167,6 +1260,11 @@ fn render_step_tune_eq_deesser(app: &mut MagicMicApp, cx: &mut Context<MagicMicA
                         "wiz-eq-ab",
                         &["Calibrated", &pair.option_a_label, &pair.option_b_label],
                         idx,
+                        &[
+                            "Balanced EQ curve automatically calculated from your speech recording.",
+                            "Richer low-end body and softer highs for a smooth radio/podcast sound.",
+                            "Tighter lows with extra vocal presence and crisp top-end sparkle.",
+                        ],
                         cx.listener(|app, i: &usize, _, cx| {
                             let choice = match *i {
                                 1 => EqTasteChoice::OptionA,
@@ -1179,7 +1277,13 @@ fn render_step_tune_eq_deesser(app: &mut MagicMicApp, cx: &mut Context<MagicMicA
                     )),
             )
         })
-        .child(eq_curve_canvas(p.advanced.eq.clone(), 110.0))
+        .child(
+            div()
+                .id("wiz-eq-curve")
+                .w_full()
+                .text_tooltip("Live frequency response curve from deep lows (20 Hz) to crisp highs (20 kHz). Updates as you adjust EQ sliders.")
+                .child(eq_curve_canvas(p.advanced.eq.clone(), 110.0)),
+        )
         .child(div().flex().gap(px(12.0)).child(s1).child(s2).child(s3))
         .child(s4)
         .into_any_element()
@@ -1265,6 +1369,10 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                     "wiz-raw-final",
                     &["Raw Mic", "Processed Voice"],
                     if is_final { 1 } else { 0 },
+                    &[
+                        "Listen to your original unfiltered microphone recording (hotkey: 1).",
+                        "Listen to your recording through the full calibrated voice chain (hotkey: 2).",
+                    ],
                     cx.listener(|app, idx: &usize, _, cx| {
                         app.set_audition_choice(if *idx == 0 {
                             AuditionChoice::Unfiltered
@@ -1351,6 +1459,7 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::base_bg())
                         .cursor_pointer()
+                        .text_tooltip("Save this calibrated setup to your profile, activate it live, and return to the main screen.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.finish_wizard_and_save();
                             cx.notify();
@@ -1371,6 +1480,7 @@ fn render_step_finish(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                         .text_color(theme::text_primary())
                         .cursor_pointer()
                         .hover(|s| s.border_color(theme::accent_cyan()))
+                        .text_tooltip("Adjust Noise, Gate, EQ, De-Esser, and Compressor one stage at a time with live A/B auditioning.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.set_wizard_step(WizardStep::TuneNoise);
                             cx.notify();
@@ -1422,6 +1532,13 @@ fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl
                 .text_color(theme::base_bg())
                 .cursor_pointer()
                 .flex_shrink_0()
+                .text_tooltip(if app.speech_buffer.is_none() {
+                    "Record a speech sample in Step 2d first to audition your voice."
+                } else if playing {
+                    "Pause looping playback of your recorded voice sample (hotkey: Space)."
+                } else {
+                    "Loop your recorded voice sample so you can hear effect changes in real time (hotkey: Space)."
+                })
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.toggle_audition_playing();
                     cx.notify();
@@ -1430,7 +1547,9 @@ fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl
         )
         .child(
             div()
+                .id("wiz-audition-waveform")
                 .flex_1()
+                .text_tooltip("Playback progress of your looping recorded speech sample.")
                 .child(waveform_bar(app.speech_waveform.clone(), progress, 36.0)),
         )
         .child(if app.wizard_step == WizardStep::Finish {
@@ -1442,6 +1561,10 @@ fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl
                 } else {
                     1
                 },
+                &[
+                    "Hear your completely unprocessed microphone recording (hotkey: 1).",
+                    "Hear your voice with the full calibrated processing chain applied (hotkey: 2).",
+                ],
                 cx.listener(|app, idx: &usize, _, cx| {
                     app.set_audition_choice(if *idx == 0 {
                         AuditionChoice::Unfiltered
@@ -1457,6 +1580,11 @@ fn render_audition_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl
                 "audition-tap",
                 &["Unfiltered (1)", "Before step (2)", "After step (3)"],
                 app.audition_choice.index(),
+                &[
+                    "Hear your completely raw microphone recording with no effects (hotkey: 1).",
+                    "Hear all earlier effects right before this step to isolate what this step changes (hotkey: 2).",
+                    "Hear your voice right after this step's processing is applied (hotkey: 3).",
+                ],
                 cx.listener(|app, idx: &usize, _, cx| {
                     app.set_audition_choice(AuditionChoice::from_index(*idx));
                     cx.notify();
@@ -1493,6 +1621,13 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                     theme::text_primary()
                 })
                 .cursor_pointer()
+                .when(step != WizardStep::Hardware, |d| {
+                    d.text_tooltip(if step == WizardStep::TuneNoise {
+                        "Return to the Review & Apply summary screen."
+                    } else {
+                        "Go back to the previous setup step."
+                    })
+                })
                 .on_click(cx.listener(|app, _, _, cx| {
                     if app.wizard_step != WizardStep::Hardware {
                         let prev = app.wizard_step.prev();
@@ -1525,6 +1660,7 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme::base_bg())
                 .cursor_pointer()
+                .text_tooltip("Save this calibrated setup to your profile, activate it live, and return to the main screen.")
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.finish_wizard_and_save();
                     cx.notify();
@@ -1541,6 +1677,13 @@ fn render_wizard_footer(step: WizardStep, cx: &mut Context<MagicMicApp>) -> impl
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme::base_bg())
                 .cursor_pointer()
+                .text_tooltip(match step {
+                    WizardStep::CaptureSpeech => {
+                        "Proceed to Review & Apply to compare Raw vs Processed voice and save your setup."
+                    }
+                    WizardStep::TuneCompressor => "Finish fine-tuning and return to Review & Apply.",
+                    _ => "Continue to the next setup step.",
+                })
                 .on_click(cx.listener(|app, _, _, cx| {
                     let next = app.wizard_step.next();
                     app.set_wizard_step(next);
@@ -1569,6 +1712,11 @@ fn wizard_adv_toggle(open: bool, cx: &mut Context<MagicMicApp>) -> impl IntoElem
             theme::text_muted()
         })
         .cursor_pointer()
+        .text_tooltip(if open {
+            "Hide fine-grained audio controls for this step."
+        } else {
+            "Show fine-grained audio controls for this step."
+        })
         .on_click(cx.listener(|app, _, _, cx| {
             app.wizard_advanced_open = !app.wizard_advanced_open;
             cx.notify();
@@ -1576,7 +1724,7 @@ fn wizard_adv_toggle(open: bool, cx: &mut Context<MagicMicApp>) -> impl IntoElem
         .child(if open { "Hide Advanced ▴" } else { "Show Advanced ▾" })
 }
 
-fn metric_chip(label: &'static str, value: String) -> impl IntoElement {
+fn metric_chip(label: &'static str, value: String) -> gpui::Div {
     div()
         .flex()
         .flex_col()

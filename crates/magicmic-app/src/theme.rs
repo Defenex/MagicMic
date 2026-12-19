@@ -133,7 +133,8 @@ pub fn apply_studio_theme(cx: &mut App) {
         theme.colors.muted_foreground = text_muted();
         theme.colors.border = border_color();
         theme.colors.input = border_color();
-        theme.colors.popover = card_bg();
+        theme.colors.popover = elevated_bg();
+        theme.colors.popover_foreground = text_primary();
         theme.colors.primary = accent_cyan();
         theme.colors.primary_foreground = rgb(0x0B0F14).into();
         theme.colors.secondary = elevated_bg();

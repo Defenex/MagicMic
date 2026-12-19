@@ -1,5 +1,8 @@
 use crate::components::meters::slider_with_bounds;
-use crate::components::{badge, eq_curve_canvas, gr_meter, level_meter, segmented_control, studio_toggle};
+use crate::components::{
+    AI_PREFERENCE_TOOLTIPS, TooltipExt, badge, eq_curve_canvas, gr_meter, level_meter,
+    segmented_control, slider_tooltip, stage_toggle_tooltip, studio_toggle,
+};
 use crate::state::{ActiveDrag, MagicMicApp, PendingCloseAction, PopoverKind, SliderKey};
 use crate::theme;
 use gpui::prelude::FluentBuilder;
@@ -7,7 +10,6 @@ use gpui::{
     AnyElement, Context, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_component::tooltip::Tooltip;
 use magicmic_core::{AiBackendId, AiBackendPreference, MaxineStatus, StageId};
 
 pub fn make_slider(
@@ -22,6 +24,11 @@ pub fn make_slider(
     let norm = app.slider_norm(key);
     let bounds_cell = app.slider_bounds_cell(key);
     let bounds_for_drag = bounds_cell.clone();
+    let tooltip = if app.active_drag.is_none() {
+        Some(SharedString::from(slider_tooltip(key)))
+    } else {
+        None
+    };
     let entity = cx.entity().downgrade();
     slider_with_bounds(
         id,
@@ -39,6 +46,8 @@ pub fn make_slider(
             });
         },
     )
+    .when_some(tooltip, |d, tip| d.text_tooltip(tip))
+    .into_any_element()
 }
 
 pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
@@ -98,6 +107,7 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .cursor_pointer()
+                                    .text_tooltip("Turns Master Bypass off and resumes all voice effects immediately.")
                                     .on_click(cx.listener(|app, _, _, cx| {
                                         app.toggle_master_bypass();
                                         cx.notify();
@@ -210,6 +220,7 @@ pub fn render_first_launch_modal(cx: &mut Context<MagicMicApp>) -> AnyElement {
                                 .text_color(theme::text_muted())
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(theme::text_primary()))
+                                .text_tooltip("Skip for now and go straight to the main screen (you can run Guided Setup anytime).")
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.dismiss_first_launch_modal();
                                     cx.notify();
@@ -227,6 +238,7 @@ pub fn render_first_launch_modal(cx: &mut Context<MagicMicApp>) -> AnyElement {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme::base_bg())
                                 .cursor_pointer()
+                                .text_tooltip("Launch the 1-minute wizard to measure your mic, room noise, and voice.")
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.accept_first_launch_guided_setup();
                                     cx.notify();
@@ -308,6 +320,7 @@ fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                             .text_color(theme::text_muted())
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme::text_primary()))
+                            .text_tooltip("Restores the calibrated settings from your last Guided Setup run (click Save to keep).")
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.reset_to_calibrated_setup();
                                 cx.notify();
@@ -328,6 +341,7 @@ fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                         .text_color(theme::text_muted())
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme::text_primary()))
+                        .text_tooltip("Resets effects to the default starting preset for your selected microphone (click Save to keep).")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.reset_to_hardware_baseline();
                             cx.notify();
@@ -349,6 +363,7 @@ fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                             .text_color(theme::text_primary())
                             .cursor_pointer()
                             .hover(|s| s.border_color(theme::amber()))
+                            .text_tooltip("Undoes your unsaved tweaks and returns to your last saved settings.")
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.revert_unsaved_changes();
                                 cx.notify();
@@ -366,6 +381,7 @@ fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::base_bg())
                             .cursor_pointer()
+                            .text_tooltip("Saves your current effect tweaks to disk so they persist next time MagicMic starts.")
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.save_dashboard_changes();
                                 cx.notify();
@@ -380,18 +396,22 @@ pub fn render_unsaved_changes_modal(
     action: PendingCloseAction,
     cx: &mut Context<MagicMicApp>,
 ) -> AnyElement {
-    let (title, body, save_label, discard_label) = match action {
+    let (title, body, save_label, discard_label, save_tooltip, discard_tooltip) = match action {
         PendingCloseAction::HideToTray => (
             "Save changes before closing?",
             "You have unsaved effect tweaks from the main screen. Closing without saving will revert MagicMic back to your last saved setup values.",
             "Save & Close",
             "Discard & Revert",
+            "Save your current tweaks and keep MagicMic running in the system tray.",
+            "Undo unsaved tweaks back to your last saved setup and minimize to the system tray.",
         ),
         PendingCloseAction::QuitApp => (
             "Save changes before quitting?",
             "You have unsaved effect tweaks from the main screen. Quitting without saving will revert your saved settings to the last applied setup.",
             "Save & Quit",
             "Discard & Quit",
+            "Save your current tweaks and exit MagicMic.",
+            "Undo unsaved tweaks back to your last saved setup and exit MagicMic.",
         ),
     };
 
@@ -458,6 +478,7 @@ pub fn render_unsaved_changes_modal(
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .cursor_pointer()
+                                .text_tooltip("Stay on the main screen without closing or discarding your tweaks.")
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.pending_close_action = None;
                                     cx.notify();
@@ -477,6 +498,7 @@ pub fn render_unsaved_changes_modal(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::red())
                                 .cursor_pointer()
+                                .text_tooltip(discard_tooltip)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.revert_unsaved_changes();
                                     app.pending_close_action = None;
@@ -509,6 +531,7 @@ pub fn render_unsaved_changes_modal(
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme::base_bg())
                                 .cursor_pointer()
+                                .text_tooltip(save_tooltip)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.save_dashboard_changes();
                                     app.pending_close_action = None;
@@ -536,6 +559,14 @@ pub fn render_unsaved_changes_modal(
 }
 
 fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
+    let input_tooltip = match &app.profile.input_device_name {
+        Some(name) => format!("Input mic: {name}. Click to choose which microphone MagicMic listens to."),
+        None => "No microphone selected. Click to choose which physical microphone MagicMic listens to.".to_string(),
+    };
+    let output_tooltip = match &app.profile.output_device_name {
+        Some(name) => format!("Output device: {name}. Click to choose where processed voice audio is sent."),
+        None => "Audition-only mode. Click to choose a virtual cable output (like VB-Cable Input) for Discord, OBS, or Zoom.".to_string(),
+    };
     let input_label = app
         .profile
         .input_device_name
@@ -612,38 +643,44 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                                 .child("MagicMic"),
                         ),
                 )
-                .child(selector_button(
-                    "input-selector-btn",
-                    "IN",
-                    input_label,
-                    theme::green(),
-                    app.engine_status.input_active,
-                    app.open_popover == Some(PopoverKind::InputDevice),
-                    cx.listener(|app, _, _, cx| {
-                        app.open_popover = if app.open_popover == Some(PopoverKind::InputDevice) {
-                            None
-                        } else {
-                            Some(PopoverKind::InputDevice)
-                        };
-                        cx.notify();
-                    }),
-                ))
-                .child(selector_button(
-                    "output-selector-btn",
-                    "OUT",
-                    output_label,
-                    output_dot_color,
-                    true,
-                    app.open_popover == Some(PopoverKind::OutputDevice),
-                    cx.listener(|app, _, _, cx| {
-                        app.open_popover = if app.open_popover == Some(PopoverKind::OutputDevice) {
-                            None
-                        } else {
-                            Some(PopoverKind::OutputDevice)
-                        };
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    selector_button(
+                        "input-selector-btn",
+                        "IN",
+                        input_label,
+                        theme::green(),
+                        app.engine_status.input_active,
+                        app.open_popover == Some(PopoverKind::InputDevice),
+                        cx.listener(|app, _, _, cx| {
+                            app.open_popover = if app.open_popover == Some(PopoverKind::InputDevice) {
+                                None
+                            } else {
+                                Some(PopoverKind::InputDevice)
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .text_tooltip(input_tooltip),
+                )
+                .child(
+                    selector_button(
+                        "output-selector-btn",
+                        "OUT",
+                        output_label,
+                        output_dot_color,
+                        true,
+                        app.open_popover == Some(PopoverKind::OutputDevice),
+                        cx.listener(|app, _, _, cx| {
+                            app.open_popover = if app.open_popover == Some(PopoverKind::OutputDevice) {
+                                None
+                            } else {
+                                Some(PopoverKind::OutputDevice)
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .text_tooltip(output_tooltip),
+                )
                 .child(
                     div()
                         .id("ai-status-pill")
@@ -661,6 +698,7 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         .text_size(px(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(ai_fg)
+                        .text_tooltip("Shows which AI noise & echo engine is active. Click to view status or switch engines.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.open_popover = if app.open_popover == Some(PopoverKind::AiInfo) {
                                 None
@@ -705,6 +743,11 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::elevated_hover()))
+                        .text_tooltip(if bypassed {
+                            "Processing is paused — raw mic audio is passing straight through. Click to resume effects."
+                        } else {
+                            "Temporarily turn off all effects to compare or pass your raw mic straight through."
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_master_bypass();
                             cx.notify();
@@ -737,6 +780,11 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         })
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme::text_primary()))
+                        .text_tooltip(if monitor_on {
+                            "Live headphone monitoring is on. Click to stop hearing your processed voice."
+                        } else {
+                            "Hear your processed voice live in your headphones (use headphones to avoid feedback)."
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_live_monitor();
                             cx.notify();
@@ -759,6 +807,7 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         .text_color(theme::base_bg())
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
+                        .text_tooltip("Step-by-step wizard that measures your mic, room noise, and voice to auto-tune effects.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.open_wizard();
                             cx.notify();
@@ -782,6 +831,7 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         .text_color(theme::text_primary())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::elevated_hover()))
+                        .text_tooltip("Configure headphone monitor output, Windows startup, AI engine, and device scanning.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.open_popover = if app.open_popover == Some(PopoverKind::Settings) {
                                 None
@@ -803,7 +853,7 @@ fn selector_button(
     show_bright_dot: bool,
     open: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let display = if label.chars().count() > 22 {
         let mut s: String = label.chars().take(21).collect();
         s.push('…');
@@ -911,6 +961,7 @@ fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::base_bg())
                         .cursor_pointer()
+                        .text_tooltip("Opens vb-audio.com to download the free virtual mic cable needed by Discord, OBS, and Zoom.")
                         .on_click(|_, _, _| {
                             MagicMicApp::open_url("https://vb-audio.com/Cable/");
                         })
@@ -929,6 +980,7 @@ fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
                         .text_color(theme::text_primary())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::elevated_hover()))
+                        .text_tooltip("Re-checks connected microphones and audio outputs after installing VB-Cable or plugging in gear.")
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.rescan_devices();
                             cx.notify();
@@ -958,13 +1010,21 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
         .flex()
         .items_center()
         .gap(px(16.0))
-        .child(level_meter(
-            "INPUT (MIC)",
-            m.input_rms_db,
-            m.input_peak_db,
-            app.input_peak_hold_db,
-            gate_thresh,
-        ))
+        .child(
+            level_meter(
+                "INPUT (MIC)",
+                m.input_rms_db,
+                m.input_peak_db,
+                app.input_peak_hold_db,
+                gate_thresh,
+            )
+            .id("meter-input-level")
+            .text_tooltip(if gate_thresh.is_some() {
+                "Live raw mic loudness before effects. Aim for green/yellow speech; the blue line marks the Noise Gate open threshold."
+            } else {
+                "Live raw mic loudness before effects. Aim for green/yellow while speaking and avoid red clipping."
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -975,11 +1035,13 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                 .border_color(theme::border_subtle())
                 .child(
                     div()
+                        .id("meter-gate-status")
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap(px(3.0))
                         .w(px(66.0))
+                        .text_tooltip("Shows whether the Noise Gate is OPEN (letting your voice through) or CLOSED (muting background noise during pauses).")
                         .child(
                             div()
                                 .text_size(px(10.0))
@@ -992,16 +1054,28 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                             badge("CLOSED", theme::text_muted(), theme::elevated_bg())
                         }),
                 )
-                .child(gr_meter("COMP GR", m.compressor_gr_db, 18.0, theme::amber()))
-                .child(gr_meter("DE-ESS GR", m.deesser_gr_db, 12.0, theme::red())),
+                .child(
+                    gr_meter("COMP GR", m.compressor_gr_db, 18.0, theme::amber())
+                        .id("meter-comp-gr")
+                        .text_tooltip("Compressor Gain Reduction — how much loud voice peaks are gently turned down to keep volume even."),
+                )
+                .child(
+                    gr_meter("DE-ESS GR", m.deesser_gr_db, 12.0, theme::red())
+                        .id("meter-deess-gr")
+                        .text_tooltip("De-Esser Gain Reduction — how much harsh 'S' and 'T' sounds are currently being softened."),
+                ),
         )
-        .child(level_meter(
-            "OUTPUT (VIRTUAL MIC)",
-            m.output_rms_db,
-            m.output_peak_db,
-            app.output_peak_hold_db,
-            None,
-        ))
+        .child(
+            level_meter(
+                "OUTPUT (VIRTUAL MIC)",
+                m.output_rms_db,
+                m.output_peak_db,
+                app.output_peak_hold_db,
+                None,
+            )
+            .id("meter-output-level")
+            .text_tooltip("Live processed voice loudness sent to your virtual mic. Stays safely below 0 dB thanks to the limiter."),
+        )
         .child(
             div()
                 .flex()
@@ -1019,10 +1093,7 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                         } else {
                             theme::text_primary()
                         })
-                        .tooltip(|window, cx| {
-                            Tooltip::new("DSP processing time per 10 ms audio frame. Values above 8 ms risk audio dropouts.")
-                                .build(window, cx)
-                        })
+                        .text_tooltip("Audio processing time per 10 ms frame. Stay under 8 ms to avoid crackles or dropouts.")
                         .child(format!("{latency_ms:.2} ms")),
                 )
                 .child(
@@ -1034,13 +1105,10 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                         } else {
                             theme::text_dim()
                         })
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(if m.xruns > 0 {
-                                "Audio dropouts (buffer underruns/overruns). Spikes mean your CPU/GPU or audio device fell behind. Click to reset."
-                            } else {
-                                "Audio dropouts (buffer underruns/overruns). Should stay 0; spikes mean your CPU/GPU or audio device fell behind."
-                            })
-                            .build(window, cx)
+                        .text_tooltip(if m.xruns > 0 {
+                            "Audio dropouts detected (your CPU/GPU or audio device briefly fell behind). Click to reset counter."
+                        } else {
+                            "Audio dropouts count. Should stay at 0; spikes mean your PC or audio device briefly fell behind."
                         })
                         .when(m.xruns > 0, |d| {
                             d.cursor_pointer().on_click(cx.listener(|app, _, _, cx| {
@@ -1121,17 +1189,20 @@ fn card_shell(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(studio_toggle(
-                            toggle_id,
-                            enabled,
-                            theme::accent_cyan(),
-                            cx.listener(move |app, _, _, cx| {
-                                let cur = app.profile.chain.stage_enabled(stage);
-                                app.profile.chain.set_stage_enabled(stage, !cur);
-                                app.push_params_to_engine();
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            studio_toggle(
+                                toggle_id,
+                                enabled,
+                                theme::accent_cyan(),
+                                cx.listener(move |app, _, _, cx| {
+                                    let cur = app.profile.chain.stage_enabled(stage);
+                                    app.profile.chain.set_stage_enabled(stage, !cur);
+                                    app.push_params_to_engine();
+                                    cx.notify();
+                                }),
+                            )
+                            .text_tooltip(stage_toggle_tooltip(stage, enabled)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1176,6 +1247,11 @@ fn card_shell(
                                 })
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(theme::text_primary()))
+                                .text_tooltip(if expanded {
+                                    "Hide fine-grained audio controls for this effect."
+                                } else {
+                                    "Show fine-grained controls for customizing this effect in detail."
+                                })
                                 .on_click(on_expand)
                                 .child(if expanded { "Advanced ▴" } else { "Advanced ▾" }),
                         ),
@@ -1231,6 +1307,7 @@ fn render_noise_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> An
                             "dash-ai-pref",
                             &["Auto", "Maxine RTX", "DeepFilter CPU"],
                             pref_idx,
+                            &AI_PREFERENCE_TOOLTIPS,
                             cx.listener(|app, idx: &usize, _, cx| {
                                 let p = match *idx {
                                     0 => AiBackendPreference::Auto,
@@ -1288,7 +1365,9 @@ fn render_gate_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
         badge("OPEN", theme::green(), theme::green_soft())
     } else {
         badge("CLOSED", theme::text_muted(), theme::elevated_bg())
-    };
+    }
+    .id("card-gate-status")
+    .text_tooltip("Shows whether your voice is currently loud enough to open the Noise Gate.");
 
     let adv = if expanded {
         let a1 = make_slider(app, SliderKey::GateOpen, "dash-gate-open", "Open Threshold", format!("{:.1} dB", g.open_threshold_db), theme::accent_cyan(), cx);
@@ -1366,6 +1445,7 @@ fn render_eq_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
         .text_color(theme::text_muted())
         .cursor_pointer()
         .hover(|s| s.text_color(theme::text_primary()))
+        .text_tooltip("Resets Warmth, Clarity, Brightness, and band gain tweaks back to your baseline EQ.")
         .on_click(cx.listener(|app, _, _, cx| {
             app.reset_eq_to_baseline();
             cx.notify();
@@ -1397,7 +1477,13 @@ fn render_eq_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(eq_curve_canvas(eq.clone(), 120.0))
+                .child(
+                    div()
+                        .id("dash-eq-curve")
+                        .w_full()
+                        .text_tooltip("Live frequency response curve from deep lows (20 Hz) to crisp highs (20 kHz). Dots mark the 5 adjustable EQ bands.")
+                        .child(eq_curve_canvas(eq.clone(), 120.0)),
+                )
                 .child(
                     div()
                         .flex()
@@ -1658,6 +1744,11 @@ fn render_input_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .text_tooltip(if has_match {
+                        "Use this microphone as input. Matches a built-in MagicMic hardware preset."
+                    } else {
+                        "Use this microphone as MagicMic's live audio input."
+                    })
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.select_input_device(id.clone(), name.clone());
                         cx.notify();
@@ -1705,6 +1796,7 @@ fn render_output_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>
             })
             .cursor_pointer()
             .hover(|s| s.bg(theme::elevated_hover()))
+            .text_tooltip("Processes audio for audition and monitoring only, without sending it to a virtual microphone.")
             .on_click(cx.listener(|app, _, _, cx| {
                 app.select_output_device(None, None);
                 cx.notify();
@@ -1741,6 +1833,11 @@ fn render_output_device_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>
                 .flex()
                 .items_center()
                 .justify_between()
+                .text_tooltip(if is_vc {
+                    "Recommended: sends processed voice to this virtual cable so Discord, OBS, or Zoom can use it as a mic."
+                } else {
+                    "Sends processed voice to this output device (pick a Virtual Cable to use it as a mic in other apps)."
+                })
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.select_output_device(Some(id.clone()), Some(name.clone()));
                     cx.notify();
@@ -1832,6 +1929,7 @@ fn render_ai_info_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                     "ai-popover-pref",
                     &["Auto", "Maxine RTX", "DeepFilter CPU"],
                     pref_idx,
+                    &AI_PREFERENCE_TOOLTIPS,
                     cx.listener(|app, idx: &usize, _, cx| {
                         let p = match *idx {
                             0 => AiBackendPreference::Auto,
@@ -1856,6 +1954,7 @@ fn render_ai_info_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> i
                 .text_xs()
                 .text_color(theme::accent_cyan())
                 .cursor_pointer()
+                .text_tooltip("Opens NVIDIA's website where RTX GPU owners can download the optional Audio Effects Redistributable.")
                 .on_click(|_, _, _| {
                     MagicMicApp::open_url(
                         "https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/",
@@ -1888,6 +1987,7 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
             .text_xs()
             .text_color(theme::text_primary())
             .cursor_pointer()
+            .text_tooltip("Plays live monitor and wizard audition audio through your default Windows playback device.")
             .on_click(cx.listener(|app, _, _, cx| {
                 app.select_monitor_device(None, None);
                 cx.notify();
@@ -1916,6 +2016,7 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                     theme::text_primary()
                 })
                 .cursor_pointer()
+                .text_tooltip("Plays live monitor and wizard audition audio through this headphone or speaker output.")
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.select_monitor_device(Some(id.clone()), Some(name.clone()));
                     cx.notify();
@@ -1970,15 +2071,18 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                         .text_color(theme::text_primary())
                         .child("Start minimized with Windows"),
                 )
-                .child(studio_toggle(
-                    "autostart-toggle",
-                    app.autostart_active,
-                    theme::accent_cyan(),
-                    cx.listener(|app, _, _, cx| {
-                        app.toggle_start_with_windows();
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    studio_toggle(
+                        "autostart-toggle",
+                        app.autostart_active,
+                        theme::accent_cyan(),
+                        cx.listener(|app, _, _, cx| {
+                            app.toggle_start_with_windows();
+                            cx.notify();
+                        }),
+                    )
+                    .text_tooltip("Automatically launch MagicMic minimized to the system tray when you sign in to Windows."),
+                ),
         )
         .child(
             div()
@@ -1995,6 +2099,7 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                     "settings-ai-pref",
                     &["Auto", "Maxine", "CPU"],
                     pref_idx,
+                    &AI_PREFERENCE_TOOLTIPS,
                     cx.listener(|app, idx: &usize, _, cx| {
                         let p = match *idx {
                             0 => AiBackendPreference::Auto,
@@ -2021,6 +2126,7 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                 .flex()
                 .justify_center()
                 .hover(|s| s.bg(theme::elevated_hover()))
+                .text_tooltip("Refreshes the list of microphones, outputs, and virtual cables connected to your PC.")
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.rescan_devices();
                     cx.notify();

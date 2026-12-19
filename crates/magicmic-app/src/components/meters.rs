@@ -1,7 +1,8 @@
+use crate::components::TooltipExt;
 use crate::theme;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
+    App, Bounds, Div, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    PathBuilder, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
     canvas, div, fill, point, px, size,
 };
 use magicmic_core::{EqBandKind, EqBandParams, EqParams};
@@ -164,7 +165,7 @@ pub fn level_meter(
     peak_db: f32,
     peak_hold_db: f32,
     gate_threshold_db: Option<f32>,
-) -> impl IntoElement {
+) -> Div {
     let rms_norm = db_to_meter_norm(rms_db, METER_MIN_DB, METER_MAX_DB);
     let peak_norm = db_to_meter_norm(peak_db, METER_MIN_DB, METER_MAX_DB);
     let hold_norm = db_to_meter_norm(peak_hold_db, METER_MIN_DB, METER_MAX_DB);
@@ -306,7 +307,7 @@ fn paint_level_bar(
 }
 
 /// Right-to-left gain reduction bar for compressor / de-esser metering.
-pub fn gr_meter(label: &'static str, gr_db: f32, max_gr_db: f32, color: Hsla) -> impl IntoElement {
+pub fn gr_meter(label: &'static str, gr_db: f32, max_gr_db: f32, color: Hsla) -> Div {
     let reduction = (-gr_db).max(0.0);
     let norm = if max_gr_db > 0.0 {
         (reduction / max_gr_db).clamp(0.0, 1.0)
@@ -547,7 +548,7 @@ pub fn slider_with_bounds(
     accent: Hsla,
     bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     on_press: impl Fn(f32, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+) -> Stateful<Div> {
     let norm = norm.clamp(0.0, 1.0);
     let label = label.into();
     let value_text = value_text.into();
@@ -631,7 +632,6 @@ pub fn slider_with_bounds(
                     .h_full(),
                 ),
         )
-        .into_any_element()
 }
 
 /// Compact pill toggle switch styled for the warm dark studio UI.
@@ -640,7 +640,7 @@ pub fn studio_toggle(
     on: bool,
     active_color: Hsla,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let track_bg = if on {
         active_color
     } else {
@@ -683,8 +683,13 @@ pub fn segmented_control(
     id_prefix: &'static str,
     options: &[&str],
     selected_idx: usize,
+    tooltips: &[&str],
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    debug_assert!(
+        tooltips.is_empty() || tooltips.len() == options.len(),
+        "segmented_control tooltips length must be empty or match options length"
+    );
     let on_select = Arc::new(on_select);
     let mut row = div()
         .flex()
@@ -723,6 +728,10 @@ pub fn segmented_control(
                     gpui::FontWeight::NORMAL
                 })
                 .hover(|s| s.text_color(theme::text_primary()))
+                .when_some(
+                    tooltips.get(idx).copied().filter(|t| !t.is_empty()),
+                    |d, tip| d.text_tooltip(tip),
+                )
                 .on_click(move |_, window, cx| cb(&idx, window, cx))
                 .child(opt.to_string()),
         );
@@ -732,7 +741,7 @@ pub fn segmented_control(
 }
 
 /// Small crisp status badge pill.
-pub fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> impl IntoElement {
+pub fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
     div()
         .px(px(7.0))
         .py(px(2.0))
