@@ -100,3 +100,61 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ inputs.prerelease || false }}
           files: dist/*
+
+      - name: Bump main to next dev version
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          if ($env:IS_PRERELEASE -eq 'true') {
+            Write-Host "Prerelease workflow_dispatch input is true; skipping version bump on main."
+            exit 0
+          }
+          if ($env:RELEASE_TAG -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+            Write-Host "Tag '$($env:RELEASE_TAG)' is not a stable vX.Y.Z release; skipping version bump on main."
+            exit 0
+          }
+
+          $relMajor = [int]$Matches[1]
+          $relMinor = [int]$Matches[2]
+          $nextMinor = $relMinor + 1
+          $targetVersion = "$relMajor.$nextMinor.0-dev"
+
+          git fetch origin main
+          git checkout -B main origin/main
+
+          $cargoToml = Get-Content -Raw -Path "Cargo.toml"
+          $wsMatch = [regex]::Match(
+            $cargoToml,
+            '(?ms)(\[workspace\.package\][^\[]*?^version\s*=\s*")(\d+)\.(\d+)\.(\d+)(?:-[^"]+)?(")'
+          )
+          if (-not $wsMatch.Success) {
+            throw "Could not locate [workspace.package] version in Cargo.toml."
+          }
+
+          $curMajor = [int]$wsMatch.Groups[2].Value
+          $curMinor = [int]$wsMatch.Groups[3].Value
+          if ($curMajor -gt $relMajor -or ($curMajor -eq $relMajor -and $curMinor -ge $nextMinor)) {
+            Write-Host "main is already at $curMajor.$curMinor.x (>= $targetVersion); skipping version bump."
+            exit 0
+          }
+
+          $updatedToml = $cargoToml.Substring(0, $wsMatch.Groups[1].Index + $wsMatch.Groups[1].Length) +
+            $targetVersion +
+            $cargoToml.Substring($wsMatch.Groups[5].Index)
+          [System.IO.File]::WriteAllText((Resolve-Path "Cargo.toml"), $updatedToml)
+
+          cargo update --workspace --offline
+          cargo metadata --locked --no-deps --format-version 1 | Out-Null
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "No version changes to commit."
+            exit 0
+          }
+
+          git commit -m "chore: bump workspace version to v$targetVersion [skip ci]"
+          git push origin main

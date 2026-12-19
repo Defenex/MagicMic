@@ -3305,7 +3305,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "magicmic-app"
-version = "0.1.0"
+version = "0.3.0-dev"
 dependencies = [
  "crossbeam-channel",
  "embed-resource",
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "magicmic-audio"
-version = "0.1.0"
+version = "0.3.0-dev"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "magicmic-calibration"
-version = "0.1.0"
+version = "0.3.0-dev"
 dependencies = [
  "magicmic-core",
  "rustfft",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "magicmic-core"
-version = "0.1.0"
+version = "0.3.0-dev"
 dependencies = [
  "directories",
  "serde",
@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "magicmic-dsp"
-version = "0.1.0"
+version = "0.3.0-dev"
 dependencies = [
  "deep-filter-rt",
  "libloading 0.9.1",
