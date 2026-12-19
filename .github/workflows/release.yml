@@ -57,7 +57,15 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build release binary
+        env:
+          MAGICMIC_VERSION: ${{ steps.meta.outputs.tag }}
         run: cargo build --release -p magicmic-app --locked
+
+      - name: Verify embedded version metadata
+        run: |
+          (Get-Item "target/release/magicmic-app.exe").VersionInfo |
+            Select-Object ProductName, ProductVersion, FileVersion |
+            Format-List
 
       - name: Package release artifacts
         env:

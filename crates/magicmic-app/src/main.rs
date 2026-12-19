@@ -2,6 +2,7 @@
 
 mod autostart;
 mod components;
+mod icon;
 mod state;
 mod theme;
 mod tray;
@@ -19,6 +20,8 @@ use state::{AppScreen, AuditionChoice, MagicMicApp, PendingCloseAction, WizardSt
 use std::sync::Arc;
 use std::time::Duration;
 use tray::{TrayCommand, TrayHandle};
+
+pub const APP_VERSION: &str = env!("MAGICMIC_DISPLAY_VERSION");
 
 struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]
@@ -294,12 +297,30 @@ fn open_main_window(app_entity: Entity<MagicMicApp>, cx: &mut App) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn AttachConsole(dw_process_id: u32) -> i32;
+            }
+            const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+        println!("MagicMic {APP_VERSION}");
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    tracing::info!("Starting MagicMic {APP_VERSION}");
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 

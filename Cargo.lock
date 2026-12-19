@@ -3308,6 +3308,7 @@ name = "magicmic-app"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "embed-resource",
  "gpui",
  "gpui-component",
  "gpui_platform",

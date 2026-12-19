@@ -1799,9 +1799,21 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
         .gap(px(10.0))
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Settings"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Settings"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(crate::APP_VERSION),
+                ),
         )
         .child(
             div()
