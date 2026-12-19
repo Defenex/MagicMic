@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64) & Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $env:INPUT_TAG
+          } else {
+            $env:GITHUB_REF_NAME
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag could not be determined."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building release for tag: $tag"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p magicmic-app --locked
+
+      - name: Package release artifacts
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stage = "dist/stage"
+          $zipName = "MagicMic-$tag-windows-x64.zip"
+          $exeName = "MagicMic-$tag-windows-x64.exe"
+
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/magicmic-app.exe" "$stage/MagicMic.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$zipName" -Force
+          Copy-Item "target/release/magicmic-app.exe" "dist/$exeName"
+          Remove-Item -Recurse -Force $stage
+
+          $hashes = Get-ChildItem "dist/*" -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $hashes | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding utf8
+          Get-ChildItem "dist" | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MagicMic ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease || false }}
+          files: dist/*
