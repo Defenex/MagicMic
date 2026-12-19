@@ -1,6 +1,6 @@
 use crate::catalog::HardwareSelection;
 use crate::params::{AiBackendPreference, ChainParams};
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,17 +60,27 @@ impl Default for UserProfile {
 
 impl UserProfile {
     pub fn default_path() -> Result<PathBuf, ProfileError> {
-        let dirs = ProjectDirs::from("com", "MagicMic", "MagicMic")
-            .ok_or(ProfileError::NoConfigDir)?;
-        Ok(dirs.config_dir().join("profile.toml"))
+        let dirs = BaseDirs::new().ok_or(ProfileError::NoConfigDir)?;
+        Ok(dirs.config_dir().join("MagicMic").join("profile.toml"))
+    }
+
+    fn legacy_path() -> Option<PathBuf> {
+        ProjectDirs::from("com", "MagicMic", "MagicMic")
+            .map(|dirs| dirs.config_dir().join("profile.toml"))
     }
 
     pub fn load() -> Result<Self, ProfileError> {
         let path = Self::default_path()?;
-        if !path.exists() {
-            return Ok(Self::default());
+        if path.exists() {
+            return Self::load_from(&path);
         }
-        Self::load_from(&path)
+        // Migrate transparently if an earlier build saved to ProjectDirs' nested path.
+        if let Some(legacy) = Self::legacy_path() {
+            if legacy.exists() {
+                return Self::load_from(&legacy);
+            }
+        }
+        Ok(Self::default())
     }
 
     pub fn save(&self) -> Result<(), ProfileError> {
@@ -123,5 +133,20 @@ mod tests {
         let minimal = "profile_name = \"Default\"\n";
         let loaded: UserProfile = toml::from_str(minimal).expect("parse should succeed");
         assert!(loaded.calibrated_chain.is_none());
+    }
+
+    #[test]
+    fn default_path_does_not_duplicate_app_name() {
+        let path = UserProfile::default_path().expect("config dir should exist");
+        let path_str = path.to_string_lossy();
+        assert!(
+            path_str.ends_with(r"MagicMic\profile.toml")
+                || path_str.ends_with("MagicMic/profile.toml"),
+            "unexpected profile path: {path_str}"
+        );
+        assert!(
+            !path_str.contains(r"MagicMic\MagicMic") && !path_str.contains("MagicMic/MagicMic"),
+            "profile path duplicated MagicMic: {path_str}"
+        );
     }
 }
