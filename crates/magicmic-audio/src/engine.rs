@@ -111,6 +111,7 @@ impl Drop for WorkerHandle {
 
 struct OutputRoute {
     producer: Option<rtrb::Producer<f32>>,
+    expect_audio: Arc<AtomicBool>,
     null_fallback: NullSink,
     worker: Option<WorkerHandle>,
 }
@@ -119,9 +120,14 @@ impl OutputRoute {
     fn null() -> Self {
         Self {
             producer: None,
+            expect_audio: Arc::new(AtomicBool::new(false)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         }
+    }
+
+    fn set_expect_audio(&self, expecting: bool) {
+        self.expect_audio.store(expecting, Ordering::Release);
     }
 
     fn write_frame(&mut self, samples: &[f32], meters: &SharedMeters) {
@@ -165,6 +171,7 @@ fn spawn_render_route(
     name: &'static str,
     device_id: Option<String>,
     allow_default: bool,
+    expect_audio_initial: bool,
     active_flag: Arc<AtomicBool>,
     meters: Arc<SharedMeters>,
     reporter: StatusReporter,
@@ -178,12 +185,14 @@ fn spawn_render_route(
     let (producer, consumer) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let expect_audio = Arc::new(AtomicBool::new(expect_audio_initial));
     let reporter_err = reporter.clone();
     let active_clone = Arc::clone(&active_flag);
 
     let callbacks = RenderWorkerCallbacks {
         active: active_clone,
         stop: stop_clone,
+        expect_audio: Arc::clone(&expect_audio),
         meters: Some(meters),
         on_error: Arc::new(move |msg| {
             warn!("{name} render error: {msg}");
@@ -201,6 +210,7 @@ fn spawn_render_route(
 
     OutputRoute {
         producer: Some(producer),
+        expect_audio,
         null_fallback: NullSink::new(SAMPLE_RATE),
         worker: Some(WorkerHandle { stop, join }),
     }
@@ -606,6 +616,7 @@ fn handle_single_cmd(
                     "magicmic-output",
                     id,
                     false,
+                    true,
                     active,
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
@@ -620,13 +631,18 @@ fn handle_single_cmd(
                     "magicmic-monitor",
                     id,
                     true,
+                    *live_monitor || *audition_playing,
                     active,
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
                 );
             }
         }
-        EngineCommand::SetLiveMonitor(enabled) => *live_monitor = enabled,
+        EngineCommand::SetLiveMonitor(enabled) => {
+            *live_monitor = enabled;
+            ctx.monitor_route
+                .set_expect_audio(*live_monitor || *audition_playing);
+        }
         EngineCommand::SetCaptureMode(mode) => {
             if matches!(
                 mode,
@@ -648,11 +664,15 @@ fn handle_single_cmd(
                 audition.set_buffer(Arc::new(Vec::new()));
                 audition.set_playing(false);
                 *audition_playing = false;
+                ctx.monitor_route
+                    .set_expect_audio(*live_monitor || *audition_playing);
             }
         },
         EngineCommand::SetAuditionPlaying(playing) => {
             *audition_playing = playing;
             audition.set_playing(playing);
+            ctx.monitor_route
+                .set_expect_audio(*live_monitor || *audition_playing);
             if playing {
                 // Pre-roll 2 frames (20 ms) so WASAPI playback starts without an initial underrun.
                 *next_audition_tick = Instant::now()
@@ -700,6 +720,7 @@ pub(crate) fn start_engine(
         "magicmic-output",
         output_device_id,
         false,
+        true,
         Arc::clone(&reporter.output_active),
         Arc::clone(&meters),
         reporter.clone(),
@@ -709,6 +730,7 @@ pub(crate) fn start_engine(
         "magicmic-monitor",
         monitor_device_id,
         true,
+        false,
         Arc::clone(&reporter.monitor_active),
         Arc::clone(&meters),
         reporter.clone(),
@@ -772,11 +794,13 @@ pub(crate) fn start_headless_for_test(
         capture_worker: None,
         output_route: OutputRoute {
             producer: Some(out_prod),
+            expect_audio: Arc::new(AtomicBool::new(true)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },
         monitor_route: OutputRoute {
             producer: Some(mon_prod),
+            expect_audio: Arc::new(AtomicBool::new(false)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
         },

@@ -92,11 +92,14 @@ impl SharedMeters {
         self.active_ai_backend
             .store(s.active_ai_backend as u8, Ordering::Relaxed);
         self.frame_time_us.store(s.frame_time_us, Ordering::Relaxed);
-        self.xruns.store(s.xruns, Ordering::Relaxed);
     }
 
     pub fn increment_xruns(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn reset_xruns(&self) {
+        self.xruns.store(0, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> MeterSnapshot {
@@ -140,12 +143,15 @@ mod tests {
             frame_time_us: 820,
             xruns: 2,
         };
-        m.update(&snap);
         m.increment_xruns();
+        m.update(&snap);
         let read = m.snapshot();
-        assert_eq!(read.xruns, 3);
+        assert_eq!(read.xruns, 1);
         assert_eq!(read.active_ai_backend, AiBackendId::NvidiaMaxine);
         assert!((read.output_peak_db - (-1.1)).abs() < 1e-6);
         assert!(read.gate_open);
+
+        m.reset_xruns();
+        assert_eq!(m.snapshot().xruns, 0);
     }
 }

@@ -28,6 +28,7 @@ pub(crate) struct RenderStreamInfo {
 pub(crate) struct RenderWorkerCallbacks {
     pub(crate) active: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) expect_audio: Arc<AtomicBool>,
     pub(crate) meters: Option<Arc<SharedMeters>>,
     pub(crate) on_error: Arc<dyn Fn(String) + Send + Sync>,
 }
@@ -60,6 +61,7 @@ impl WasapiRenderSink {
         let callbacks = RenderWorkerCallbacks {
             active: Arc::clone(&active),
             stop: Arc::clone(&stop),
+            expect_audio: Arc::new(AtomicBool::new(true)),
             meters: None,
             on_error: Arc::new(|msg| warn!("WASAPI render sink error: {msg}")),
         };
@@ -316,51 +318,66 @@ pub(crate) fn run_wasapi_render_loop(
             continue;
         }
 
-        // Pull only enough 48 kHz mono samples to keep staging comfortably ahead of `avail`
-        // so the upstream `rtrb` ring buffers naturally without ballooning staging.
-        let target_staging = avail + 480;
-        while resampled_staging.len() < target_staging {
-            let want = target_staging
-                .saturating_sub(resampled_staging.len())
-                .min(mono_pull.len());
-            if want == 0 {
-                break;
+        let expecting = callbacks.expect_audio.load(Ordering::Acquire);
+        if !expecting {
+            had_audio = false;
+            // Discard any stale queued audio so toggling monitoring back on doesn't burst.
+            loop {
+                let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull);
+                if popped.is_empty() {
+                    break;
+                }
             }
-            let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
-            if popped.is_empty() {
-                break;
+            resampled_staging.clear();
+            frame_mono.clear();
+            frame_mono.resize(avail, 0.0);
+        } else {
+            // Pull only enough 48 kHz mono samples to keep staging comfortably ahead of `avail`
+            // so the upstream `rtrb` ring buffers naturally without ballooning staging.
+            let target_staging = avail + 480;
+            while resampled_staging.len() < target_staging {
+                let want = target_staging
+                    .saturating_sub(resampled_staging.len())
+                    .min(mono_pull.len());
+                if want == 0 {
+                    break;
+                }
+                let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
+                if popped.is_empty() {
+                    break;
+                }
+                had_audio = true;
+                resample_tmp.clear();
+                if resampler
+                    .process_append(popped, &mut resample_tmp)
+                    .is_ok()
+                {
+                    resampled_staging.extend(resample_tmp.iter().copied());
+                }
             }
-            had_audio = true;
-            resample_tmp.clear();
-            if resampler
-                .process_append(popped, &mut resample_tmp)
-                .is_ok()
-            {
-                resampled_staging.extend(resample_tmp.iter().copied());
-            }
-        }
 
-        frame_mono.clear();
-        let take = resampled_staging.len().min(avail);
-        if take > 0 {
-            frame_mono.extend(resampled_staging.drain(..take));
-        }
-        if frame_mono.len() < avail {
-            if had_audio {
+            frame_mono.clear();
+            let take = resampled_staging.len().min(avail);
+            if take > 0 {
+                frame_mono.extend(resampled_staging.drain(..take));
+            }
+            if frame_mono.len() < avail {
+                if had_audio {
+                    if let Some(m) = &callbacks.meters {
+                        m.increment_xruns();
+                    }
+                }
+                frame_mono.resize(avail, 0.0);
+            }
+
+            // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).
+            let max_staging = (device_rate as usize / 5).max(avail * 6);
+            if resampled_staging.len() > max_staging {
+                let drop_n = resampled_staging.len() - max_staging / 2;
+                resampled_staging.drain(..drop_n);
                 if let Some(m) = &callbacks.meters {
                     m.increment_xruns();
                 }
-            }
-            frame_mono.resize(avail, 0.0);
-        }
-
-        // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).
-        let max_staging = (device_rate as usize / 5).max(avail * 6);
-        if resampled_staging.len() > max_staging {
-            let drop_n = resampled_staging.len() - max_staging / 2;
-            resampled_staging.drain(..drop_n);
-            if let Some(m) = &callbacks.meters {
-                m.increment_xruns();
             }
         }
 

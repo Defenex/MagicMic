@@ -7,6 +7,7 @@ use gpui::{
     AnyElement, Context, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
+use gpui_component::tooltip::Tooltip;
 use magicmic_core::{AiBackendId, AiBackendPreference, MaxineStatus, StageId};
 
 pub fn make_slider(
@@ -65,7 +66,7 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                 .flex_col()
                 .gap(px(12.0))
                 .when(show_vb_banner, |d| d.child(render_vb_cable_banner(cx)))
-                .child(render_meter_strip(app))
+                .child(render_meter_strip(app, cx))
                 .child(render_save_revert_bar(app, cx))
                 .when(bypassed, |d| {
                     d.child(
@@ -832,7 +833,7 @@ fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
         )
 }
 
-fn render_meter_strip(app: &MagicMicApp) -> impl IntoElement {
+fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
     let m = app.meters;
     let gate_thresh = if app.profile.chain.advanced.gate.enabled {
         Some(app.profile.chain.advanced.gate.open_threshold_db)
@@ -906,23 +907,48 @@ fn render_meter_strip(app: &MagicMicApp) -> impl IntoElement {
                 .flex_shrink_0()
                 .child(
                     div()
+                        .id("meter-dsp-latency")
                         .text_size(px(10.5))
                         .text_color(if latency_ms > 8.0 {
                             theme::red()
                         } else {
                             theme::text_primary()
                         })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("DSP processing time per 10 ms audio frame. Values above 8 ms risk audio dropouts.")
+                                .build(window, cx)
+                        })
                         .child(format!("{latency_ms:.2} ms")),
                 )
                 .child(
                     div()
+                        .id("meter-audio-drops")
                         .text_size(px(10.0))
                         .text_color(if m.xruns > 0 {
                             theme::amber()
                         } else {
                             theme::text_dim()
                         })
-                        .child(format!("{} xruns", m.xruns)),
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if m.xruns > 0 {
+                                "Audio dropouts (buffer underruns/overruns). Spikes mean your CPU/GPU or audio device fell behind. Click to reset."
+                            } else {
+                                "Audio dropouts (buffer underruns/overruns). Should stay 0; spikes mean your CPU/GPU or audio device fell behind."
+                            })
+                            .build(window, cx)
+                        })
+                        .when(m.xruns > 0, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|app, _, _, cx| {
+                                app.engine.meters.reset_xruns();
+                                app.meters.xruns = 0;
+                                cx.notify();
+                            }))
+                        })
+                        .child(if m.xruns == 1 {
+                            "1 drop".to_string()
+                        } else {
+                            format!("{} drops", m.xruns)
+                        }),
                 ),
         )
 }
