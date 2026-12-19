@@ -1,6 +1,6 @@
 # MagicMic
 
-MagicMic is a lightweight, beginner-friendly Windows desktop app built in **Pure Rust + GPUI** for real-time microphone cleanup and voice shaping. Pick your mic, run a quick guided calibration, compare raw vs. processed audio live, and send a clean, balanced voice to Discord, Zoom, OBS, or games—with zero audio-engineering background required.
+MagicMic is a lightweight, beginner-friendly Windows desktop app built in **Rust + GPUI** for real-time microphone cleanup and voice shaping. Pick your mic, run a quick guided calibration, compare raw vs. processed audio live, and send a clean, balanced voice to Discord, Zoom, OBS, or games—with zero audio-engineering background required.
 
 ---
 
