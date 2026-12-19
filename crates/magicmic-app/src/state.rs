@@ -372,7 +372,7 @@ impl MagicMicApp {
             output_hold_at: now,
             engine_status,
             live_monitor: false,
-            autostart_active: autostart::is_enabled(),
+            autostart_active: autostart::sync_if_enabled(),
             open_popover: None,
             expanded: ExpandedCards::default(),
             status_toast: None,
