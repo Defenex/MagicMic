@@ -115,3 +115,9 @@ target\release\magicmic-app.exe
 - `crates/magicmic-calibration` — Gain check, room silence FFT analyzer, typing click analyzer, speech analyzer, and baseline solver
 - `crates/magicmic-audio` — Windows WASAPI capture/render engine, `rubato` resampling, VB-Cable detection, and `AudioOutputSink` abstraction
 - `crates/magicmic-app` — Pure Rust + GPUI dark studio UI, Guided Setup wizard, system tray integration, and Windows auto-start helper
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
