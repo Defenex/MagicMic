@@ -295,6 +295,7 @@ pub struct MagicMicApp {
     pub saved_chain: ChainParams,
     pub pending_close_action: Option<PendingCloseAction>,
     pub allow_close_without_prompt: bool,
+    pub show_first_launch_modal: bool,
 
     // Slider drag state
     pub active_drag: Option<ActiveDrag>,
@@ -353,6 +354,8 @@ impl MagicMicApp {
         let engine_status = engine.status();
         let saved_chain = profile.chain.clone();
         let draft = profile.chain.clone();
+        let show_first_launch_modal =
+            !profile.onboarding_prompt_seen && !profile.calibration_completed;
         let now = Instant::now();
 
         let mut this = Self {
@@ -377,6 +380,7 @@ impl MagicMicApp {
             saved_chain,
             pending_close_action: None,
             allow_close_without_prompt: false,
+            show_first_launch_modal,
 
             active_drag: None,
             slider_bounds: HashMap::new(),
@@ -694,7 +698,21 @@ impl MagicMicApp {
         }
     }
 
+    pub fn dismiss_first_launch_modal(&mut self) {
+        self.show_first_launch_modal = false;
+        self.profile.onboarding_prompt_seen = true;
+        self.save_profile();
+    }
+
+    pub fn accept_first_launch_guided_setup(&mut self) {
+        self.show_first_launch_modal = false;
+        self.profile.onboarding_prompt_seen = true;
+        self.save_profile();
+        self.open_wizard();
+    }
+
     pub fn open_wizard(&mut self) {
+        self.show_first_launch_modal = false;
         self.open_popover = None;
         self.screen = AppScreen::Wizard;
         self.wizard_step = WizardStep::Hardware;
@@ -747,6 +765,7 @@ impl MagicMicApp {
         self.profile.calibrated_chain = Some(self.profile.chain.clone());
         self.profile.ai_preference = self.profile.chain.advanced.ai.preference;
         self.profile.calibration_completed = true;
+        self.profile.onboarding_prompt_seen = true;
         self.saved_chain = self.profile.chain.clone();
         self.screen = AppScreen::Dashboard;
         self.engine.update_params(self.profile.chain.clone());

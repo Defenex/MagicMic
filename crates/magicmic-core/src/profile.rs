@@ -36,6 +36,7 @@ pub struct UserProfile {
     pub ai_preference: AiBackendPreference,
     pub start_with_windows: bool,
     pub calibration_completed: bool,
+    pub onboarding_prompt_seen: bool,
 }
 
 impl Default for UserProfile {
@@ -54,6 +55,7 @@ impl Default for UserProfile {
             ai_preference: AiBackendPreference::Auto,
             start_with_windows: false,
             calibration_completed: false,
+            onboarding_prompt_seen: false,
         }
     }
 }
@@ -115,6 +117,7 @@ mod tests {
         profile.input_device_name = Some("Elgato Wave:3".into());
         profile.hardware.mic_id = Some("elgato-wave-3".into());
         profile.calibration_completed = true;
+        profile.onboarding_prompt_seen = true;
         profile.chain.simple.denoise_strength = 0.72;
         profile.chain.apply_simple_controls();
         profile.calibrated_chain = Some(profile.chain.clone());
@@ -133,6 +136,7 @@ mod tests {
         let minimal = "profile_name = \"Default\"\n";
         let loaded: UserProfile = toml::from_str(minimal).expect("parse should succeed");
         assert!(loaded.calibrated_chain.is_none());
+        assert!(!loaded.onboarding_prompt_seen);
     }
 
     #[test]

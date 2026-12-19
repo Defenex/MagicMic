@@ -126,11 +126,116 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
     if let Some(kind) = popover {
         root = root.child(render_popover_layer(app, kind, cx));
     }
+    if app.show_first_launch_modal && pending_close.is_none() {
+        root = root.child(render_first_launch_modal(cx));
+    }
     if let Some(action) = pending_close {
         root = root.child(render_unsaved_changes_modal(action, cx));
     }
 
     root.into_any_element()
+}
+
+pub fn render_first_launch_modal(cx: &mut Context<MagicMicApp>) -> AnyElement {
+    div()
+        .id("first-launch-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme::with_alpha(0x000000, 165))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(|_, _, _| {})
+        .child(
+            div()
+                .id("first-launch-modal-card")
+                .w(px(440.0))
+                .p(px(22.0))
+                .rounded(theme::CARD_RADIUS)
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::accent_cyan())
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .on_click(|_, _, _| {})
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge("Welcome", theme::accent_cyan(), theme::accent_cyan_soft()))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("Welcome to MagicMic"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("It looks like it's your first time launching MagicMic. Would you like to follow the Guided Setup?"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Guided Setup calibrates your microphone, room noise, and voice effects in about a minute. You can also run it anytime from the top bar."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("first-launch-no-btn")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(theme::CONTROL_RADIUS)
+                                .bg(theme::elevated_bg())
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme::text_primary()))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.dismiss_first_launch_modal();
+                                    cx.notify();
+                                }))
+                                .child("No"),
+                        )
+                        .child(
+                            div()
+                                .id("first-launch-yes-btn")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(theme::CONTROL_RADIUS)
+                                .bg(theme::accent_cyan())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::base_bg())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.accept_first_launch_guided_setup();
+                                    cx.notify();
+                                }))
+                                .child("Yes, Start Guided Setup"),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_save_revert_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
