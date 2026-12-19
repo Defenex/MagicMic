@@ -856,7 +856,7 @@ impl MagicMicApp {
 
     pub fn toggle_audition_playing(&mut self) {
         if self.speech_buffer.is_none() {
-            self.set_toast("Record a speech sample in Step 2c first");
+            self.set_toast("Record a speech sample in Step 2d first");
             return;
         }
         self.audition_playing = !self.audition_playing;

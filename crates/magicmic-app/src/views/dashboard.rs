@@ -155,6 +155,7 @@ pub fn render_first_launch_modal(cx: &mut Context<MagicMicApp>) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .on_click(|_, _, _| {})
         .child(
             div()
@@ -423,6 +424,7 @@ pub fn render_unsaved_changes_modal(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .on_click(cx.listener(|app, _, _, cx| {
             app.pending_close_action = None;
             cx.notify();
@@ -1673,6 +1675,7 @@ fn render_popover_layer(
         .right(px(0.0))
         .bottom(px(0.0))
         .bg(theme::with_alpha(0x000000, 90))
+        .occlude()
         .on_click(cx.listener(|app, _, _, cx| {
             app.open_popover = None;
             cx.notify();
