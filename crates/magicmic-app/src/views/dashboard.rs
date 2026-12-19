@@ -1151,7 +1151,7 @@ fn render_effect_cards(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
         )
 }
 
-fn card_shell(
+struct CardShellProps {
     title: &'static str,
     subtitle: &'static str,
     enabled: bool,
@@ -1159,12 +1159,25 @@ fn card_shell(
     expanded: bool,
     expand_id: &'static str,
     toggle_id: &'static str,
+}
+
+fn card_shell(
+    props: CardShellProps,
     on_expand: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     cx: &mut Context<MagicMicApp>,
     body: impl IntoElement,
     advanced: Option<AnyElement>,
     extra_header: Option<AnyElement>,
 ) -> AnyElement {
+    let CardShellProps {
+        title,
+        subtitle,
+        enabled,
+        stage,
+        expanded,
+        expand_id,
+        toggle_id,
+    } = props;
     div()
         .flex_1()
         .min_w(px(280.0))
@@ -1328,13 +1341,15 @@ fn render_noise_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> An
     };
 
     card_shell(
-        "Noise & Room Echo",
-        "AI voice isolation & dereverb",
-        enabled,
-        StageId::AiEnhance,
-        expanded,
-        "expand-noise",
-        "toggle-noise",
+        CardShellProps {
+            title: "Noise & Room Echo",
+            subtitle: "AI voice isolation & dereverb",
+            enabled,
+            stage: StageId::AiEnhance,
+            expanded,
+            expand_id: "expand-noise",
+            toggle_id: "toggle-noise",
+        },
         cx.listener(|app, _, _, cx| {
             app.expanded.noise = !app.expanded.noise;
             cx.notify();
@@ -1393,13 +1408,15 @@ fn render_gate_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
     };
 
     card_shell(
-        "Noise Gate",
-        "Silences pauses between sentences",
-        enabled,
-        StageId::Gate,
-        expanded,
-        "expand-gate",
-        "toggle-gate",
+        CardShellProps {
+            title: "Noise Gate",
+            subtitle: "Silences pauses between sentences",
+            enabled,
+            stage: StageId::Gate,
+            expanded,
+            expand_id: "expand-gate",
+            toggle_id: "toggle-gate",
+        },
         cx.listener(|app, _, _, cx| {
             app.expanded.gate = !app.expanded.gate;
             cx.notify();
@@ -1507,13 +1524,15 @@ fn render_eq_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyEl
     };
 
     card_shell(
-        "Voice EQ",
-        "5-band tonal shaping around your mic baseline",
-        enabled,
-        StageId::Eq,
-        expanded,
-        "expand-eq",
-        "toggle-eq",
+        CardShellProps {
+            title: "Voice EQ",
+            subtitle: "5-band tonal shaping around your mic baseline",
+            enabled,
+            stage: StageId::Eq,
+            expanded,
+            expand_id: "expand-eq",
+            toggle_id: "toggle-eq",
+        },
         cx.listener(|app, _, _, cx| {
             app.expanded.eq = !app.expanded.eq;
             cx.notify();
@@ -1560,13 +1579,15 @@ fn render_deesser_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
     };
 
     card_shell(
-        "De-Esser",
-        "Tames harsh 'S' and 'T' sounds",
-        enabled,
-        StageId::DeEsser,
-        expanded,
-        "expand-deesser",
-        "toggle-deesser",
+        CardShellProps {
+            title: "De-Esser",
+            subtitle: "Tames harsh 'S' and 'T' sounds",
+            enabled,
+            stage: StageId::DeEsser,
+            expanded,
+            expand_id: "expand-deesser",
+            toggle_id: "toggle-deesser",
+        },
         cx.listener(|app, _, _, cx| {
             app.expanded.deesser = !app.expanded.deesser;
             cx.notify();
@@ -1637,13 +1658,15 @@ fn render_comp_card(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> Any
     };
 
     card_shell(
-        "Compressor & Limiter",
-        "Broadcast consistency with peak protection",
-        enabled,
-        StageId::Compressor,
-        expanded,
-        "expand-comp",
-        "toggle-comp",
+        CardShellProps {
+            title: "Compressor & Limiter",
+            subtitle: "Broadcast consistency with peak protection",
+            enabled,
+            stage: StageId::Compressor,
+            expanded,
+            expand_id: "expand-comp",
+            toggle_id: "toggle-comp",
+        },
         cx.listener(|app, _, _, cx| {
             app.expanded.comp = !app.expanded.comp;
             cx.notify();

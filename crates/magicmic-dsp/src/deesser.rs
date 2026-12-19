@@ -80,16 +80,17 @@ impl DeEsser {
                 max_gr = gr_db;
             }
 
-            if block_counter == 0 {
-                if (cut_db - self.last_cut_db).abs() > 0.05 || cut_db == 0.0 && self.last_cut_db != 0.0 {
-                    self.last_cut_db = cut_db;
-                    let coeffs = if cut_db > 0.02 {
-                        BiquadCoeffs::peaking(center_hz, -cut_db, q, self.sample_rate)
-                    } else {
-                        BiquadCoeffs::identity()
-                    };
-                    self.cut_filter.set_target(coeffs);
-                }
+            if block_counter == 0
+                && ((cut_db - self.last_cut_db).abs() > 0.05
+                    || (cut_db == 0.0 && self.last_cut_db != 0.0))
+            {
+                self.last_cut_db = cut_db;
+                let coeffs = if cut_db > 0.02 {
+                    BiquadCoeffs::peaking(center_hz, -cut_db, q, self.sample_rate)
+                } else {
+                    BiquadCoeffs::identity()
+                };
+                self.cut_filter.set_target(coeffs);
             }
             block_counter = (block_counter + 1) & 15; // every 16 samples (~0.33 ms)
 

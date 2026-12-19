@@ -292,7 +292,7 @@ pub fn analyze_typing(samples: &[f32], silence: &SilenceReport) -> TypingReport 
 
     let mut all_frame_peaks = Vec::new();
     let mut click_frame_peaks = Vec::new();
-    for chunk in samples.chunks_exact(FRAME_SIZE) {
+    for chunk in samples.as_chunks::<FRAME_SIZE>().0 {
         let p_db = linear_to_db(compute_peak(chunk));
         all_frame_peaks.push(p_db);
         if p_db > floor_thresh_db {
@@ -452,7 +452,7 @@ pub fn analyze_speech(samples: &[f32], silence: &SilenceReport) -> SpeechReport 
     let mut frame_dbs: Vec<f32> = Vec::new();
 
     if samples.len() >= FRAME_SIZE {
-        for chunk in samples.chunks_exact(FRAME_SIZE) {
+        for chunk in samples.as_chunks::<FRAME_SIZE>().0 {
             let pwr: f64 = chunk
                 .iter()
                 .map(|&s| {

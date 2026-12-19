@@ -38,7 +38,7 @@ mod tests {
     fn sine_rms_db(freq_hz: f32, amp: f32, num_frames: usize, mut process: impl FnMut(&mut [f32; FRAME_SIZE])) -> f32 {
         let mut phase = 0.0f64;
         let phase_inc = 2.0 * std::f64::consts::PI * freq_hz as f64 / SAMPLE_RATE as f64;
-        let measure_frames = num_frames.min(10).max(1);
+        let measure_frames = num_frames.clamp(1, 10);
         let measure_start = num_frames - measure_frames;
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;

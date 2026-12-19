@@ -17,6 +17,7 @@ use gpui_component::Root;
 use magicmic_audio::{AudioEngine, AudioEngineHandle, EngineCommand, discover_devices};
 use magicmic_core::UserProfile;
 use state::{AppScreen, AuditionChoice, MagicMicApp, PendingCloseAction, WizardStep};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tray::{TrayCommand, TrayHandle};
@@ -340,7 +341,7 @@ fn main() {
         profile.output_device_id.clone(),
         profile.monitor_device_id.clone(),
     ));
-    let tray = Arc::new(TrayHandle::new(profile.chain.master_bypass));
+    let tray = Rc::new(TrayHandle::new(profile.chain.master_bypass));
     let tray_rx = tray.receiver.clone();
 
     let app_engine = engine.clone();
@@ -371,7 +372,7 @@ fn main() {
                     while let Ok(cmd) = tray_rx.try_recv() {
                         match cmd {
                             TrayCommand::OpenWindow => {
-                                let _ = cx.update(|cx| {
+                                cx.update(|cx| {
                                     if cx.windows().is_empty() {
                                         open_main_window(tray_entity.clone(), cx);
                                     } else {
@@ -380,7 +381,7 @@ fn main() {
                                 });
                             }
                             TrayCommand::ToggleBypass => {
-                                let _ = cx.update(|cx| {
+                                cx.update(|cx| {
                                     tray_entity.update(cx, |app, cx| {
                                         app.toggle_master_bypass();
                                         cx.notify();

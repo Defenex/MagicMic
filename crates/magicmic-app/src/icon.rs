@@ -55,7 +55,7 @@ pub fn encode_ico(sizes: &[u32]) -> Vec<u8> {
     for &size in sizes {
         let rgba = generate_mic_icon_rgba(size);
         let xor_len = (size as usize) * (size as usize) * 4;
-        let and_row_bytes = (((size as usize) + 31) / 32) * 4;
+        let and_row_bytes = (size as usize).div_ceil(32) * 4;
         let and_len = and_row_bytes * (size as usize);
 
         let mut dib = Vec::with_capacity(40 + xor_len + and_len);
@@ -169,10 +169,10 @@ fn sample_mic_icon(u: f32, v: f32) -> (f32, f32, f32, f32) {
     // U-shaped cradle arc
     let arc_cy = v - 0.44;
     let arc_dist = (cx * cx + arc_cy * arc_cy).sqrt();
-    let in_cradle = v >= 0.42 && v <= 0.69 && (arc_dist - 0.22).abs() <= 0.035;
+    let in_cradle = (0.42..=0.69).contains(&v) && (arc_dist - 0.22).abs() <= 0.035;
 
     // Stem + base
-    let in_stem = cx.abs() <= 0.034 && v >= 0.64 && v <= 0.80;
+    let in_stem = cx.abs() <= 0.034 && (0.64..=0.80).contains(&v);
     let in_base = sd_rounded_box(cx, v - 0.81, 0.16, 0.034, 0.028) <= 0.0;
 
     if in_capsule {

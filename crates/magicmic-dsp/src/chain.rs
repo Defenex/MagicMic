@@ -235,7 +235,6 @@ impl VoiceChain {
         let mut gate_attenuation_db = 0.0_f32;
         let mut deesser_gr_db = 0.0_f32;
         let mut compressor_gr_db = 0.0_f32;
-        let active_ai;
 
         macro_rules! tap_point {
             ($point:expr) => {
@@ -331,7 +330,7 @@ impl VoiceChain {
                 &mut cap_b,
             );
         }
-        active_ai = if self.params.advanced.ai.enabled {
+        let active_ai = if self.params.advanced.ai.enabled {
             self.ai.process_frame(frame);
             self.ai.backend_id()
         } else {

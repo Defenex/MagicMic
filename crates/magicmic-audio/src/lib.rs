@@ -185,7 +185,7 @@ mod tests {
         let mut expanded = Vec::new();
         expand_mono_to_interleaved(&mono, 3, &mut expanded);
         assert_eq!(expanded.len(), 12);
-        for (i, chunk) in expanded.chunks_exact(3).enumerate() {
+        for (i, chunk) in expanded.as_chunks::<3>().0.iter().enumerate() {
             assert_eq!(chunk, &[mono[i], mono[i], mono[i]]);
         }
     }

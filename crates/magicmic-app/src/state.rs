@@ -278,7 +278,7 @@ pub struct MagicMicApp {
     pub devices: DeviceDiscoveryReport,
     pub catalog: HardwareCatalog,
     pub engine: Arc<AudioEngineHandle>,
-    pub tray: Arc<TrayHandle>,
+    pub tray: Rc<TrayHandle>,
     pub meters: MeterSnapshot,
     pub input_peak_hold_db: f32,
     pub output_peak_hold_db: f32,
@@ -345,7 +345,7 @@ impl MagicMicApp {
         profile: UserProfile,
         devices: DeviceDiscoveryReport,
         engine: Arc<AudioEngineHandle>,
-        tray: Arc<TrayHandle>,
+        tray: Rc<TrayHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
         let catalog = HardwareCatalog::load_embedded();

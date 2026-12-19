@@ -235,7 +235,7 @@ impl HardwareCatalog {
                 let t = token.to_ascii_lowercase();
                 if !t.is_empty() && lower.contains(&t) {
                     let score = t.len();
-                    if best.map_or(true, |(b_score, _)| score > b_score) {
+                    if best.is_none_or(|(b_score, _)| score > b_score) {
                         best = Some((score, mic));
                     }
                 }

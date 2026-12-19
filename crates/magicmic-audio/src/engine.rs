@@ -440,25 +440,20 @@ fn run_engine_worker(mut ctx: EngineContext) {
     let mut running = true;
     while running {
         // 1. Drain all queued control commands promptly.
-        loop {
-            match ctx.cmd_rx.try_recv() {
-                Ok(cmd) => {
-                    if !handle_single_cmd(
-                        cmd,
-                        &mut ctx,
-                        &mut audition,
-                        &mut capture_mode,
-                        &mut captured_samples,
-                        &mut live_monitor,
-                        &mut audition_playing,
-                        &mut audition_tap,
-                        &mut next_audition_tick,
-                    ) {
-                        running = false;
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(cmd) = ctx.cmd_rx.try_recv() {
+            if !handle_single_cmd(
+                cmd,
+                &mut ctx,
+                &mut audition,
+                &mut capture_mode,
+                &mut captured_samples,
+                &mut live_monitor,
+                &mut audition_playing,
+                &mut audition_tap,
+                &mut next_audition_tick,
+            ) {
+                running = false;
+                break;
             }
         }
         if !running {

@@ -113,11 +113,13 @@ mod tests {
 
     #[test]
     fn profile_round_trips_toml() {
-        let mut profile = UserProfile::default();
-        profile.input_device_name = Some("Elgato Wave:3".into());
+        let mut profile = UserProfile {
+            input_device_name: Some("Elgato Wave:3".into()),
+            calibration_completed: true,
+            onboarding_prompt_seen: true,
+            ..Default::default()
+        };
         profile.hardware.mic_id = Some("elgato-wave-3".into());
-        profile.calibration_completed = true;
-        profile.onboarding_prompt_seen = true;
         profile.chain.simple.denoise_strength = 0.72;
         profile.chain.apply_simple_controls();
         profile.calibrated_chain = Some(profile.chain.clone());
