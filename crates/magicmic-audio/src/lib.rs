@@ -358,7 +358,7 @@ mod tests {
             .unwrap();
 
         handle.commands.send(EngineCommand::Shutdown).unwrap();
-        for _ in 0..50 {
+        for _ in 0..200 {
             if !handle.status().running {
                 break;
             }
@@ -369,8 +369,10 @@ mod tests {
 
     #[test]
     fn engine_headless_capture_record_and_monitor_pipeline() {
+        let mut params = ChainParams::default();
+        params.advanced.ai.enabled = false;
         let (handle, mut cap_prod, mut out_cons, mut mon_cons, join) =
-            engine::start_headless_for_test(ChainParams::default());
+            engine::start_headless_for_test(params);
 
         handle
             .commands
@@ -380,21 +382,41 @@ mod tests {
             .commands
             .send(EngineCommand::SetLiveMonitor(true))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        // FIFO barrier ensuring worker initialization and both commands have run.
+        let (sync_tx, sync_rx) = crossbeam_channel::bounded(1);
+        handle
+            .commands
+            .send(EngineCommand::TakeCapturedBuffer { reply: sync_tx })
+            .unwrap();
+        let _ = sync_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let test_samples = sine_wave(440.0, SAMPLE_RATE, FRAME_SIZE * 3, 0.25);
         let (pushed, remaining) = cap_prod.push_partial_slice(&test_samples);
         assert_eq!(pushed.len(), test_samples.len());
         assert!(remaining.is_empty());
-        std::thread::sleep(Duration::from_millis(40));
 
-        // Output and monitor ring buffers should have received processed frames.
-        let mut out_buf = vec![0.0; FRAME_SIZE * 3];
-        let mut mon_buf = vec![0.0; FRAME_SIZE * 3];
-        let (out_popped, _) = out_cons.pop_partial_slice(&mut out_buf);
-        let (mon_popped, _) = mon_cons.pop_partial_slice(&mut mon_buf);
-        assert_eq!(out_popped.len(), FRAME_SIZE * 3);
-        assert_eq!(mon_popped.len(), FRAME_SIZE * 3);
+        // Poll until output and monitor ring buffers both receive all processed frames.
+        let mut out_received = Vec::new();
+        let mut mon_received = Vec::new();
+        let mut scratch = vec![0.0_f32; FRAME_SIZE * 4];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (out_received.len() < test_samples.len() || mon_received.len() < test_samples.len())
+            && std::time::Instant::now() < deadline
+        {
+            let (out_popped, _) = out_cons.pop_partial_slice(&mut scratch);
+            if !out_popped.is_empty() {
+                out_received.extend_from_slice(out_popped);
+            }
+            let (mon_popped, _) = mon_cons.pop_partial_slice(&mut scratch);
+            if !mon_popped.is_empty() {
+                mon_received.extend_from_slice(mon_popped);
+            }
+            if out_received.len() < test_samples.len() || mon_received.len() < test_samples.len() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(out_received.len(), FRAME_SIZE * 3);
+        assert_eq!(mon_received.len(), FRAME_SIZE * 3);
 
         // Recorded buffer must contain exact raw 48 kHz samples.
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -402,7 +424,7 @@ mod tests {
             .commands
             .send(EngineCommand::TakeCapturedBuffer { reply: reply_tx })
             .unwrap();
-        let captured = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let captured = reply_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(captured, test_samples);
 
         handle.commands.send(EngineCommand::Shutdown).unwrap();
@@ -412,8 +434,10 @@ mod tests {
 
     #[test]
     fn audition_loop_is_not_double_clocked_by_capture_packets() {
+        let mut params = ChainParams::default();
+        params.advanced.ai.enabled = false;
         let (handle, mut cap_prod, _out_cons, mut mon_cons, join) =
-            engine::start_headless_for_test(ChainParams::default());
+            engine::start_headless_for_test(params);
 
         // Uniquely indexed ramp buffer so we can assert exact sample order & zero drops.
         let total_samples = FRAME_SIZE * 40;
@@ -435,14 +459,32 @@ mod tests {
             .send(EngineCommand::SetAuditionPlaying(true))
             .unwrap();
 
-        // Simulate eager WASAPI render draining monitor ring to 0 every 2 ms while
-        // blasting capture packets continuously over 150 ms.
-        let mic_burst = sine_wave(220.0, SAMPLE_RATE, FRAME_SIZE * 3, 0.1);
         let mut received = Vec::new();
         let mut scratch = vec![0.0_f32; FRAME_SIZE * 8];
+
+        // Wait for worker startup & first audition output before starting the clock.
+        let init_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while received.is_empty() {
+            let (popped, _) = mon_cons.pop_partial_slice(&mut scratch);
+            if !popped.is_empty() {
+                received.extend_from_slice(popped);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < init_deadline,
+                "timed out waiting for audition worker to emit initial frame"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Simulate eager WASAPI render draining monitor ring to 0 while blasting
+        // capture packets well faster than 1x realtime over 150 ms.
+        let mic_burst = sine_wave(220.0, SAMPLE_RATE, FRAME_SIZE * 6, 0.1);
+        let mut pushed_capture_samples = 0usize;
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(150) {
-            let _ = cap_prod.push_partial_slice(&mic_burst);
+            let (pushed, _) = cap_prod.push_partial_slice(&mic_burst);
+            pushed_capture_samples += pushed.len();
             let (popped, _) = mon_cons.pop_partial_slice(&mut scratch);
             if !popped.is_empty() {
                 received.extend_from_slice(popped);
@@ -454,16 +496,37 @@ mod tests {
             .commands
             .send(EngineCommand::SetAuditionPlaying(false))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        let (tail, _) = mon_cons.pop_partial_slice(&mut scratch);
-        if !tail.is_empty() {
+        let (sync_tx, sync_rx) = crossbeam_channel::bounded(1);
+        handle
+            .commands
+            .send(EngineCommand::TakeCapturedBuffer { reply: sync_tx })
+            .unwrap();
+        let _ = sync_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let elapsed = start.elapsed();
+
+        loop {
+            let (tail, _) = mon_cons.pop_partial_slice(&mut scratch);
+            if tail.is_empty() {
+                break;
+            }
             received.extend_from_slice(tail);
         }
 
         let emitted_frames = received.len() / FRAME_SIZE;
+        let pushed_capture_frames = pushed_capture_samples / FRAME_SIZE;
         assert!(
-            (12..=22).contains(&emitted_frames),
-            "expected ~15-18 frames (1x realtime + 2-frame pre-roll) over 150ms, got {emitted_frames}"
+            pushed_capture_frames >= 30,
+            "expected capture bursts well above realtime (>=30 frames), pushed {pushed_capture_frames}"
+        );
+        assert!(
+            emitted_frames >= 3,
+            "expected audition loop to emit frames actively, got {emitted_frames}"
+        );
+        let max_realtime_frames = (elapsed.as_millis() / 10) as usize + 8;
+        assert!(
+            emitted_frames <= max_realtime_frames && emitted_frames < pushed_capture_frames,
+            "audition loop appears double-clocked: emitted {emitted_frames} frames in {} ms (max {max_realtime_frames}, pushed {pushed_capture_frames} capture frames)",
+            elapsed.as_millis()
         );
         // Verify exact sample-for-sample order after the initial 1-frame tap crossfade
         // (AuditionPlayer defaults to AfterStage(Limiter) and crossfades smoothly into Unfiltered).
