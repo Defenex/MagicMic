@@ -669,4 +669,112 @@ mod tests {
             start.elapsed()
         );
     }
+
+    #[test]
+    fn drift_compensator_preserves_sine_at_unity_ratio() {
+        let mut drift = resample::DriftCompensator::new();
+        drift.set_ratio(1.0);
+        let input = sine_wave(1000.0, SAMPLE_RATE, 4800, 0.5);
+        let mut output = Vec::with_capacity(4800);
+        for chunk in input.chunks(480) {
+            drift.process_append(chunk, &mut output);
+        }
+        assert_eq!(output.len(), input.len() - 2);
+        let max_err = output
+            .iter()
+            .zip(input.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "unity-ratio sine error too high: {max_err}"
+        );
+    }
+
+    #[test]
+    fn drift_compensator_locks_onto_faster_and_slower_clocks_without_xruns() {
+        let target_48k = 1440.0_f64;
+        let max_buf_48k = 7200usize;
+        let ticks = 6000; // 60 seconds at 10 ms/tick.
+        let avail = 480usize;
+
+        for (label, input_rate_hz) in [("faster (+500 ppm)", 48_024.0_f64), ("slower (-500 ppm)", 47_976.0_f64)] {
+            let mut drift = resample::DriftCompensator::new();
+            drift.seed_buffer_estimate(target_48k);
+
+            let mut upstream = std::collections::VecDeque::<f32>::new();
+            for _ in 0..(target_48k as usize) {
+                upstream.push_back(0.0);
+            }
+            let mut staging = std::collections::VecDeque::<f32>::new();
+            let mut in_acc = 0.0_f64;
+            let mut chunk = Vec::with_capacity(512);
+            let mut out_tmp = Vec::with_capacity(1024);
+            let mut underruns = 0usize;
+            let mut overflows = 0usize;
+            let mut last_pre_drain_buf = 0.0_f64;
+
+            for _ in 0..ticks {
+                in_acc += input_rate_hz * 0.01;
+                let produce = in_acc.floor() as usize;
+                in_acc -= produce as f64;
+                for _ in 0..produce {
+                    upstream.push_back(0.0);
+                }
+
+                let total_buf =
+                    upstream.len() as f64 + drift.pending_input_len() as f64 + staging.len() as f64;
+                last_pre_drain_buf = total_buf;
+                drift.update_control(total_buf, target_48k, 0.01);
+
+                let target_staging = avail + 480;
+                while staging.len() < target_staging {
+                    chunk.clear();
+                    for _ in 0..480 {
+                        if let Some(s) = upstream.pop_front() {
+                            chunk.push(s);
+                        } else {
+                            break;
+                        }
+                    }
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    out_tmp.clear();
+                    drift.process_append(&chunk, &mut out_tmp);
+                    staging.extend(out_tmp.iter().copied());
+                }
+
+                if staging.len() < avail {
+                    underruns += 1;
+                    staging.clear();
+                } else {
+                    staging.drain(..avail);
+                }
+                if upstream.len() > max_buf_48k {
+                    overflows += 1;
+                }
+            }
+
+            assert_eq!(underruns, 0, "{label}: expected 0 underruns, got {underruns}");
+            assert_eq!(overflows, 0, "{label}: expected 0 overflows, got {overflows}");
+            assert!(
+                (last_pre_drain_buf - target_48k).abs() < 120.0,
+                "{label}: final pre-drain buffer {last_pre_drain_buf:.1} drifted from {target_48k:.1}"
+            );
+            if input_rate_hz > 48_000.0 {
+                assert!(
+                    drift.ratio() > 1.0003,
+                    "{label}: expected ratio > 1.0003, got {:.6}",
+                    drift.ratio()
+                );
+            } else {
+                assert!(
+                    drift.ratio() < 0.9997,
+                    "{label}: expected ratio < 0.9997, got {:.6}",
+                    drift.ratio()
+                );
+            }
+        }
+    }
 }

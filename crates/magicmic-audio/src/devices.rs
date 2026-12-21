@@ -66,6 +66,56 @@ impl Drop for ComGuard {
     }
 }
 
+/// RAII guard registering the current thread with Windows MMCSS (`"Pro Audio"`)
+/// so real-time audio capture, DSP, and render threads are prioritized by the scheduler.
+pub(crate) struct MmcssGuard {
+    #[cfg(target_os = "windows")]
+    handle: *mut core::ffi::c_void,
+}
+
+impl MmcssGuard {
+    pub(crate) fn pro_audio() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "avrt")]
+            extern "system" {
+                fn AvSetMmThreadCharacteristicsW(
+                    task_name: *const u16,
+                    task_index: *mut u32,
+                ) -> *mut core::ffi::c_void;
+            }
+            let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut task_index: u32 = 0;
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task_index) };
+            if handle.is_null() {
+                debug!(
+                    "AvSetMmThreadCharacteristicsW(\"Pro Audio\") unavailable on this thread"
+                );
+            }
+            Self { handle }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if !self.handle.is_null() {
+            #[link(name = "avrt")]
+            extern "system" {
+                fn AvRevertMmThreadCharacteristics(avrt_handle: *mut core::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.handle);
+            }
+        }
+    }
+}
+
 fn friendly_name(device: &Device, fallback_id: &str) -> String {
     device
         .get_friendlyname()

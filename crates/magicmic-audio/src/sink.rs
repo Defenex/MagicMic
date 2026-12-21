@@ -1,5 +1,5 @@
-use crate::devices::{open_device, ComGuard};
-use crate::resample::{encode_mono_to_wasapi_bytes, MonoResampler};
+use crate::devices::{open_device, ComGuard, MmcssGuard};
+use crate::resample::{encode_mono_to_wasapi_bytes, DriftCompensator, MonoResampler};
 use crate::{AudioError, AudioOutputSink, NullSink};
 use magicmic_core::SharedMeters;
 use magicmic_dsp::SAMPLE_RATE;
@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
 
@@ -16,6 +17,12 @@ const RENDER_BUFFER_HNS: i64 = 300_000;
 const RENDER_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 2;
 /// Timeout waiting on WASAPI event callbacks so shutdown stays responsive.
 const EVENT_WAIT_TIMEOUT_MS: u32 = 50;
+/// Minimum pre-roll cushion before starting render playback (35 ms at 48 kHz).
+const MIN_PRE_ROLL_48K: usize = (SAMPLE_RATE as usize * 35) / 1000;
+/// Safety cap on upstream ring buildup before trimming excess latency (150 ms at 48 kHz).
+const MAX_UPSTREAM_48K: usize = (SAMPLE_RATE as usize * 150) / 1000;
+/// Minimum interval between repeated xrun warning log entries.
+const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Metadata reported once a WASAPI render endpoint initializes on its MTA thread.
 pub(crate) struct RenderStreamInfo {
@@ -165,6 +172,7 @@ pub(crate) fn run_wasapi_render_loop(
 ) {
     // Declare ComGuard FIRST so all COM objects drop before CoUninitialize.
     let _com = ComGuard::init_mta();
+    let _mmcss = MmcssGuard::pro_audio();
 
     let result = (|| -> Result<_, AudioError> {
         let enumerator = DeviceEnumerator::new()
@@ -257,6 +265,8 @@ pub(crate) fn run_wasapi_render_loop(
     // Pre-fill initial buffer with silence before starting the stream.
     let mut mono_pull = vec![0.0_f32; 4096];
     let mut resampled_staging: VecDeque<f32> = VecDeque::with_capacity(device_rate as usize / 10);
+    let mut drift = DriftCompensator::new();
+    let mut drift_tmp = Vec::with_capacity(4096);
     let mut resample_tmp = Vec::with_capacity(4096);
     let mut frame_mono = Vec::with_capacity(buffer_frames as usize);
     let mut encode_buf =
@@ -298,6 +308,19 @@ pub(crate) fn run_wasapi_render_loop(
     }
 
     let mut had_audio = false;
+    let mut last_xrun_log: Option<Instant> = None;
+
+    let mut maybe_log_xrun = |msg: &dyn Fn() -> String| {
+        let now = Instant::now();
+        let should_log = match last_xrun_log {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= XRUN_LOG_INTERVAL,
+        };
+        if should_log {
+            last_xrun_log = Some(now);
+            warn!("{}", msg());
+        }
+    };
 
     while !callbacks.stop.load(Ordering::Acquire) {
         if event.wait_for_event(EVENT_WAIT_TIMEOUT_MS).is_err() {
@@ -329,54 +352,137 @@ pub(crate) fn run_wasapi_render_loop(
                 }
             }
             resampled_staging.clear();
+            drift.reset();
+            resampler.reset();
             frame_mono.clear();
             frame_mono.resize(avail, 0.0);
         } else {
-            // Pull only enough 48 kHz mono samples to keep staging comfortably ahead of `avail`
-            // so the upstream `rtrb` ring buffers naturally without ballooning staging.
-            let target_staging = avail + 480;
-            while resampled_staging.len() < target_staging {
-                let want = target_staging
-                    .saturating_sub(resampled_staging.len())
-                    .min(mono_pull.len());
-                if want == 0 {
-                    break;
-                }
-                let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
-                if popped.is_empty() {
-                    break;
-                }
-                had_audio = true;
-                resample_tmp.clear();
-                if resampler
-                    .process_append(popped, &mut resample_tmp)
-                    .is_ok()
-                {
-                    resampled_staging.extend(resample_tmp.iter().copied());
+            let avail_48k =
+                ((avail as u64 * SAMPLE_RATE as u64) / device_rate.max(1) as u64) as usize;
+            let target_before_drain_48k = (avail_48k + 1440).max(MIN_PRE_ROLL_48K);
+
+            if !had_audio {
+                if consumer.slots() < target_before_drain_48k {
+                    frame_mono.clear();
+                    frame_mono.resize(avail, 0.0);
+                } else {
+                    if consumer.slots() > target_before_drain_48k + 480 {
+                        let mut trimmed = 0usize;
+                        while consumer.slots() > target_before_drain_48k {
+                            let want =
+                                (consumer.slots() - target_before_drain_48k).min(mono_pull.len());
+                            let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
+                            if popped.is_empty() {
+                                break;
+                            }
+                            trimmed += popped.len();
+                        }
+                        if trimmed > 0 {
+                            debug!(
+                                "Trimmed {trimmed} startup burst samples before render start ({} Hz, rtrb={})",
+                                device_rate,
+                                consumer.slots()
+                            );
+                        }
+                    }
+                    had_audio = true;
+                    drift.seed_buffer_estimate(consumer.slots() as f64);
                 }
             }
 
-            frame_mono.clear();
-            let take = resampled_staging.len().min(avail);
-            if take > 0 {
-                frame_mono.extend(resampled_staging.drain(..take));
-            }
-            if frame_mono.len() < avail {
-                if had_audio {
+            if had_audio {
+                // Hard overflow guard on upstream ring (only triggers after huge OS stalls).
+                if consumer.slots() > MAX_UPSTREAM_48K {
+                    let mut dropped = 0usize;
+                    while consumer.slots() > target_before_drain_48k {
+                        let want = (consumer.slots() - target_before_drain_48k).min(mono_pull.len());
+                        let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
+                        if popped.is_empty() {
+                            break;
+                        }
+                        dropped += popped.len();
+                    }
+                    drift.seed_buffer_estimate(consumer.slots() as f64);
                     if let Some(m) = &callbacks.meters {
                         m.increment_xruns();
                     }
+                    maybe_log_xrun(&|| {
+                        format!(
+                            "WASAPI render upstream overflow trimmed {dropped} samples ({} Hz, rtrb={})",
+                            device_rate,
+                            consumer.slots()
+                        )
+                    });
                 }
-                frame_mono.resize(avail, 0.0);
-            }
 
-            // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).
-            let max_staging = (device_rate as usize / 5).max(avail * 6);
-            if resampled_staging.len() > max_staging {
-                let drop_n = resampled_staging.len() - max_staging / 2;
-                resampled_staging.drain(..drop_n);
-                if let Some(m) = &callbacks.meters {
-                    m.increment_xruns();
+                // Update PI clock-drift controller from total buffered depth before draining `avail`.
+                let staging_48k = (resampled_staging.len() as f64)
+                    * (SAMPLE_RATE as f64 / device_rate.max(1) as f64);
+                let total_buffered_48k = consumer.slots() as f64
+                    + drift.pending_input_len() as f64
+                    + resampler.pending_input_len() as f64
+                    + staging_48k;
+                let dt_s = avail as f64 / device_rate.max(1) as f64;
+                drift.update_control(total_buffered_48k, target_before_drain_48k as f64, dt_s);
+
+                // Pull in 480-sample chunks while staging stays ahead of `avail`.
+                let target_staging = avail + (device_rate as usize / 100).max(64);
+                while resampled_staging.len() < target_staging {
+                    let want = 480usize.min(mono_pull.len());
+                    let (popped, _rem) = consumer.pop_partial_slice(&mut mono_pull[..want]);
+                    if popped.is_empty() {
+                        break;
+                    }
+                    drift_tmp.clear();
+                    drift.process_append(popped, &mut drift_tmp);
+                    if !drift_tmp.is_empty() {
+                        resample_tmp.clear();
+                        if resampler
+                            .process_append(&drift_tmp, &mut resample_tmp)
+                            .is_ok()
+                        {
+                            resampled_staging.extend(resample_tmp.iter().copied());
+                        }
+                    }
+                }
+
+                frame_mono.clear();
+                let take = resampled_staging.len().min(avail);
+                if take > 0 {
+                    frame_mono.extend(resampled_staging.drain(..take));
+                }
+                if frame_mono.len() < avail {
+                    if let Some(m) = &callbacks.meters {
+                        m.increment_xruns();
+                    }
+                    maybe_log_xrun(&|| {
+                        format!(
+                            "WASAPI render underrun ({} Hz, avail={}, take={}, rtrb={}, ratio={:.6})",
+                            device_rate,
+                            avail,
+                            take,
+                            consumer.slots(),
+                            drift.ratio()
+                        )
+                    });
+                    frame_mono.resize(avail, 0.0);
+                }
+
+                // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).
+                let max_staging = (device_rate as usize / 5).max(avail * 6);
+                if resampled_staging.len() > max_staging {
+                    let drop_n = resampled_staging.len() - max_staging / 2;
+                    resampled_staging.drain(..drop_n);
+                    if let Some(m) = &callbacks.meters {
+                        m.increment_xruns();
+                    }
+                    maybe_log_xrun(&|| {
+                        format!(
+                            "WASAPI render staging overflow trimmed {drop_n} samples ({} Hz, ratio={:.6})",
+                            device_rate,
+                            drift.ratio()
+                        )
+                    });
                 }
             }
         }

@@ -1,4 +1,4 @@
-use crate::devices::{resolve_capture_device, ComGuard};
+use crate::devices::{resolve_capture_device, ComGuard, MmcssGuard};
 use crate::resample::{decode_wasapi_bytes_to_mono, MonoResampler};
 use crate::sink::{run_wasapi_render_loop, RenderWorkerCallbacks};
 use crate::{
@@ -171,6 +171,7 @@ struct OutputRoute {
     expect_audio: Arc<AtomicBool>,
     null_fallback: NullSink,
     worker: Option<WorkerHandle>,
+    last_overflow_log: Option<Instant>,
 }
 
 impl OutputRoute {
@@ -180,6 +181,7 @@ impl OutputRoute {
             expect_audio: Arc::new(AtomicBool::new(false)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
+            last_overflow_log: None,
         }
     }
 
@@ -192,6 +194,19 @@ impl OutputRoute {
             let (_pushed, remaining) = prod.push_partial_slice(samples);
             if !remaining.is_empty() {
                 meters.increment_xruns();
+                let now = Instant::now();
+                let should_log = match self.last_overflow_log {
+                    None => true,
+                    Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(2),
+                };
+                if should_log {
+                    self.last_overflow_log = Some(now);
+                    warn!(
+                        "Output ring overflow: dropped {} of {} samples",
+                        remaining.len(),
+                        samples.len()
+                    );
+                }
             }
         } else {
             let _ = self.null_fallback.write_mono_frame(samples);
@@ -210,6 +225,7 @@ fn spawn_capture_worker(
     device_id: Option<String>,
     device_name: Option<String>,
     producer: rtrb::Producer<f32>,
+    capture_wake: crossbeam_channel::Sender<()>,
     meters: Arc<SharedMeters>,
     reporter: StatusReporter,
 ) -> WorkerHandle {
@@ -225,6 +241,7 @@ fn spawn_capture_worker(
                 device_id,
                 device_name,
                 producer,
+                capture_wake,
                 meters,
                 stop_clone,
                 wake_for_loop,
@@ -291,6 +308,7 @@ fn spawn_render_route(
             wake: None,
             join,
         }),
+        last_overflow_log: None,
     }
 }
 
@@ -348,6 +366,7 @@ fn run_wasapi_capture_loop(
     preferred_id: Option<String>,
     preferred_name: Option<String>,
     mut producer: rtrb::Producer<f32>,
+    capture_wake: crossbeam_channel::Sender<()>,
     meters: Arc<SharedMeters>,
     stop: Arc<AtomicBool>,
     wake_tx: crossbeam_channel::Sender<()>,
@@ -357,6 +376,7 @@ fn run_wasapi_capture_loop(
     // Declare ComGuard FIRST so DeviceEventRegistration, DeviceEnumerator, and all
     // per-stream COM objects drop in reverse order before CoUninitialize.
     let _com = ComGuard::init_mta();
+    let _mmcss = MmcssGuard::pro_audio();
 
     let enumerator = match DeviceEnumerator::new() {
         Ok(e) => e,
@@ -623,6 +643,7 @@ fn run_wasapi_capture_loop(
                     }
                     if !resampled_buf.is_empty() {
                         let _ = producer.push_partial_slice(&resampled_buf);
+                        let _ = capture_wake.try_send(());
                     }
                 }
 
@@ -669,6 +690,8 @@ fn run_wasapi_capture_loop(
 
 struct EngineContext {
     cmd_rx: Receiver<EngineCommand>,
+    capture_wake_tx: crossbeam_channel::Sender<()>,
+    capture_wake_rx: crossbeam_channel::Receiver<()>,
     params: Arc<ArcSwap<ChainParams>>,
     meters: Arc<SharedMeters>,
     reporter: StatusReporter,
@@ -680,6 +703,11 @@ struct EngineContext {
 }
 
 fn run_engine_worker(mut ctx: EngineContext) {
+    let _mmcss = if ctx.use_wasapi {
+        Some(MmcssGuard::pro_audio())
+    } else {
+        None
+    };
     let mut last_params_ptr = Arc::as_ptr(&ctx.params.load());
     let initial_params = ctx.params.load().as_ref().clone();
 
@@ -688,6 +716,24 @@ fn run_engine_worker(mut ctx: EngineContext) {
         .set_ai_status(chain.active_ai_backend(), chain.maxine_status().clone());
     let mut audition = AuditionPlayer::new(initial_params);
     audition.set_looping(true);
+
+    if ctx.use_wasapi {
+        let mut discard = [0.0_f32; FRAME_SIZE];
+        let mut discarded = 0usize;
+        loop {
+            let (popped, _rem) = ctx.capture_rx.pop_partial_slice(&mut discard);
+            if popped.is_empty() {
+                break;
+            }
+            discarded += popped.len();
+        }
+        if discarded > 0 {
+            debug!(
+                "Discarded {discarded} pre-init capture samples queued during DSP startup"
+            );
+        }
+        while ctx.capture_wake_rx.try_recv().is_ok() {}
+    }
 
     let mut capture_mode = CaptureMode::Idle;
     let mut captured_samples: Vec<f32> = Vec::new();
@@ -815,27 +861,38 @@ fn run_engine_worker(mut ctx: EngineContext) {
             }
         } else {
             if processed_any {
+                while ctx.capture_wake_rx.try_recv().is_ok() {}
                 continue;
             }
-            // Wait gently for commands or incoming capture frames (low idle CPU).
-            match ctx.cmd_rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(cmd) => {
-                    if !handle_single_cmd(
-                        cmd,
-                        &mut ctx,
-                        &mut audition,
-                        &mut capture_mode,
-                        &mut captured_samples,
-                        &mut live_monitor,
-                        &mut audition_playing,
-                        &mut audition_tap,
-                        &mut next_audition_tick,
-                    ) {
-                        break;
+            // Wake immediately on commands or newly captured audio frames (no sleep jitter).
+            let idle_timeout = if ctx.use_wasapi {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(2)
+            };
+            crossbeam_channel::select! {
+                recv(ctx.cmd_rx) -> res => match res {
+                    Ok(cmd) => {
+                        if !handle_single_cmd(
+                            cmd,
+                            &mut ctx,
+                            &mut audition,
+                            &mut capture_mode,
+                            &mut captured_samples,
+                            &mut live_monitor,
+                            &mut audition_playing,
+                            &mut audition_tap,
+                            &mut next_audition_tick,
+                        ) {
+                            break;
+                        }
                     }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                    Err(_) => break,
+                },
+                recv(ctx.capture_wake_rx) -> _ => {
+                    while ctx.capture_wake_rx.try_recv().is_ok() {}
+                },
+                default(idle_timeout) => {}
             }
         }
     }
@@ -880,6 +937,7 @@ fn handle_single_cmd(
                     id,
                     name,
                     prod,
+                    ctx.capture_wake_tx.clone(),
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
                 ));
@@ -989,10 +1047,12 @@ pub(crate) fn start_engine(
     let reporter = StatusReporter::new(Arc::clone(&status), initial_status);
 
     let (cap_prod, cap_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
+    let (capture_wake_tx, capture_wake_rx) = crossbeam_channel::bounded::<()>(1);
     let capture_worker = Some(spawn_capture_worker(
         input_device_id,
         input_device_name,
         cap_prod,
+        capture_wake_tx.clone(),
         Arc::clone(&meters),
         reporter.clone(),
     ));
@@ -1019,6 +1079,8 @@ pub(crate) fn start_engine(
 
     let ctx = EngineContext {
         cmd_rx: rx,
+        capture_wake_tx,
+        capture_wake_rx,
         params: Arc::clone(&params),
         meters: Arc::clone(&meters),
         reporter,
@@ -1065,9 +1127,12 @@ pub(crate) fn start_headless_for_test(
     let (cap_prod, cap_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let (out_prod, out_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let (mon_prod, mon_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
+    let (capture_wake_tx, capture_wake_rx) = crossbeam_channel::bounded::<()>(1);
 
     let ctx = EngineContext {
         cmd_rx: rx,
+        capture_wake_tx,
+        capture_wake_rx,
         params: Arc::clone(&params),
         meters: Arc::clone(&meters),
         reporter,
@@ -1078,12 +1143,14 @@ pub(crate) fn start_headless_for_test(
             expect_audio: Arc::new(AtomicBool::new(true)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
+            last_overflow_log: None,
         },
         monitor_route: OutputRoute {
             producer: Some(mon_prod),
             expect_audio: Arc::new(AtomicBool::new(false)),
             null_fallback: NullSink::new(SAMPLE_RATE),
             worker: None,
+            last_overflow_log: None,
         },
         use_wasapi: false,
     };

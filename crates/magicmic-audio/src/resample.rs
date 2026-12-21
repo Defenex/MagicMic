@@ -4,6 +4,7 @@ use rubato::{
     Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
 };
+use std::collections::VecDeque;
 use wasapi::SampleType;
 
 /// Real-time mono `f32` resampler built on `rubato = "5.1.1"`.
@@ -80,6 +81,10 @@ impl MonoResampler {
 
     pub fn is_bypass(&self) -> bool {
         self.inner.is_none()
+    }
+
+    pub fn pending_input_len(&self) -> usize {
+        self.pending_in.len()
     }
 
     pub fn input_delay_frames(&self) -> usize {
@@ -325,4 +330,124 @@ pub fn encode_mono_to_wasapi_bytes(
     }
 
     Ok(())
+}
+
+/// Adaptive PI-controlled cubic drift compensator operating at the internal 48 kHz rate.
+///
+/// Compensates slight hardware quartz mismatches between the capture microphone and the
+/// virtual output endpoint (typically 20–200 ppm) without introducing audible pitch shift
+/// or periodic underruns/overflows.
+pub struct DriftCompensator {
+    history: VecDeque<f32>,
+    phase: f64,
+    primed: bool,
+    ratio: f64,
+    smoothed_buf_48k: Option<f64>,
+    integral_err: f64,
+}
+
+impl DriftCompensator {
+    const MAX_DRIFT_RATIO: f64 = 0.005;
+    const PI_KP: f64 = 0.25;
+    const PI_KI: f64 = 0.015;
+    const SMOOTH_ALPHA: f64 = 0.05;
+
+    pub fn new() -> Self {
+        Self {
+            history: VecDeque::with_capacity(1024),
+            phase: 1.0,
+            primed: false,
+            ratio: 1.0,
+            smoothed_buf_48k: None,
+            integral_err: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.phase = 1.0;
+        self.primed = false;
+        self.ratio = 1.0;
+        self.smoothed_buf_48k = None;
+        self.integral_err = 0.0;
+    }
+
+    pub fn seed_buffer_estimate(&mut self, buffered_48k: f64) {
+        self.smoothed_buf_48k = Some(buffered_48k);
+        self.integral_err = 0.0;
+    }
+
+    pub fn ratio(&self) -> f64 {
+        self.ratio
+    }
+
+    #[cfg(test)]
+    pub fn set_ratio(&mut self, ratio: f64) {
+        self.ratio = ratio.clamp(1.0 - Self::MAX_DRIFT_RATIO, 1.0 + Self::MAX_DRIFT_RATIO);
+    }
+
+    pub fn pending_input_len(&self) -> usize {
+        self.history.len().saturating_sub(1)
+    }
+
+    /// Updates the resampling ratio from the current total buffered depth (48 kHz samples)
+    /// relative to `target_48k` over interval `dt_s`.
+    pub fn update_control(&mut self, buffered_48k: f64, target_48k: f64, dt_s: f64) {
+        if dt_s <= 0.0 || !dt_s.is_finite() {
+            return;
+        }
+        let smoothed = match self.smoothed_buf_48k {
+            Some(prev) => prev + Self::SMOOTH_ALPHA * (buffered_48k - prev),
+            None => buffered_48k,
+        };
+        self.smoothed_buf_48k = Some(smoothed);
+
+        let err_s = (smoothed - target_48k) / 48_000.0;
+        let max_integral = Self::MAX_DRIFT_RATIO / Self::PI_KI;
+        self.integral_err = (self.integral_err + err_s * dt_s).clamp(-max_integral, max_integral);
+        let adj = (Self::PI_KP * err_s + Self::PI_KI * self.integral_err)
+            .clamp(-Self::MAX_DRIFT_RATIO, Self::MAX_DRIFT_RATIO);
+        self.ratio = 1.0 + adj;
+    }
+
+    /// Appends mono 48 kHz input samples and emits drift-compensated samples via 4-point
+    /// Catmull-Rom cubic interpolation.
+    pub fn process_append(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        if !input.is_empty() {
+            if !self.primed {
+                self.history.push_back(0.0);
+                self.phase = 1.0;
+                self.primed = true;
+            }
+            self.history.extend(input.iter().copied());
+        }
+
+        while self.history.len() >= 4 {
+            let p0 = self.history[0];
+            let p1 = self.history[1];
+            let p2 = self.history[2];
+            let p3 = self.history[3];
+            let t = (self.phase - 1.0) as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let sample = 0.5
+                * ((2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+            output.push(sample);
+
+            self.phase += self.ratio;
+            while self.phase >= 2.0 && !self.history.is_empty() {
+                self.history.pop_front();
+                self.phase -= 1.0;
+            }
+        }
+    }
+}
+
+impl Default for DriftCompensator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
