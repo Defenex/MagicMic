@@ -52,6 +52,12 @@ pub fn make_slider(
 
 pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
     let show_vb_banner = app.devices.detected_virtual_cable_id.is_none();
+    let show_mic_disconnected_banner = app.engine_status.input_reconnecting;
+    let disconnected_mic_name = app
+        .profile
+        .input_device_name
+        .clone()
+        .unwrap_or_else(|| "your microphone".to_string());
     let bypassed = app.profile.chain.master_bypass;
     let popover = app.open_popover;
     let pending_close = app.pending_close_action;
@@ -75,6 +81,9 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                 .flex_col()
                 .gap(px(12.0))
                 .when(show_vb_banner, |d| d.child(render_vb_cable_banner(cx)))
+                .when(show_mic_disconnected_banner, |d| {
+                    d.child(render_mic_disconnected_banner(&disconnected_mic_name, cx))
+                })
                 .child(render_meter_strip(app, cx))
                 .child(render_save_revert_bar(app, cx))
                 .when(bypassed, |d| {
@@ -561,9 +570,27 @@ pub fn render_unsaved_changes_modal(
 }
 
 fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
-    let input_tooltip = match &app.profile.input_device_name {
-        Some(name) => format!("Input mic: {name}. Click to choose which microphone MagicMic listens to."),
-        None => "No microphone selected. Click to choose which physical microphone MagicMic listens to.".to_string(),
+    let input_tooltip = if app.engine_status.input_reconnecting {
+        match &app.profile.input_device_name {
+            Some(name) => format!(
+                "Input mic ({name}) is disconnected — waiting to reconnect automatically. Click to switch microphones."
+            ),
+            None => "Selected microphone is disconnected — waiting to reconnect automatically. Click to switch microphones.".to_string(),
+        }
+    } else {
+        match &app.profile.input_device_name {
+            Some(name) => {
+                format!("Input mic: {name}. Click to choose which microphone MagicMic listens to.")
+            }
+            None => "No microphone selected. Click to choose which physical microphone MagicMic listens to.".to_string(),
+        }
+    };
+    let (input_dot_color, input_show_dot) = if app.engine_status.input_active {
+        (theme::green(), true)
+    } else if app.engine_status.input_reconnecting {
+        (theme::amber(), true)
+    } else {
+        (theme::text_dim(), false)
     };
     let output_tooltip = match &app.profile.output_device_name {
         Some(name) => format!("Output device: {name}. Click to choose where processed voice audio is sent."),
@@ -650,15 +677,16 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         "input-selector-btn",
                         "IN",
                         input_label,
-                        theme::green(),
-                        app.engine_status.input_active,
+                        input_dot_color,
+                        input_show_dot,
                         app.open_popover == Some(PopoverKind::InputDevice),
                         cx.listener(|app, _, _, cx| {
-                            app.open_popover = if app.open_popover == Some(PopoverKind::InputDevice) {
-                                None
+                            if app.open_popover == Some(PopoverKind::InputDevice) {
+                                app.open_popover = None;
                             } else {
-                                Some(PopoverKind::InputDevice)
-                            };
+                                app.refresh_devices_silently();
+                                app.open_popover = Some(PopoverKind::InputDevice);
+                            }
                             cx.notify();
                         }),
                     )
@@ -673,11 +701,12 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         true,
                         app.open_popover == Some(PopoverKind::OutputDevice),
                         cx.listener(|app, _, _, cx| {
-                            app.open_popover = if app.open_popover == Some(PopoverKind::OutputDevice) {
-                                None
+                            if app.open_popover == Some(PopoverKind::OutputDevice) {
+                                app.open_popover = None;
                             } else {
-                                Some(PopoverKind::OutputDevice)
-                            };
+                                app.refresh_devices_silently();
+                                app.open_popover = Some(PopoverKind::OutputDevice);
+                            }
                             cx.notify();
                         }),
                     )
@@ -835,11 +864,12 @@ fn render_top_bar(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl Into
                         .hover(|s| s.bg(theme::elevated_hover()))
                         .text_tooltip("Configure headphone monitor output, Windows startup, AI engine, and device scanning.")
                         .on_click(cx.listener(|app, _, _, cx| {
-                            app.open_popover = if app.open_popover == Some(PopoverKind::Settings) {
-                                None
+                            if app.open_popover == Some(PopoverKind::Settings) {
+                                app.open_popover = None;
                             } else {
-                                Some(PopoverKind::Settings)
-                            };
+                                app.refresh_devices_silently();
+                                app.open_popover = Some(PopoverKind::Settings);
+                            }
                             cx.notify();
                         }))
                         .child("Settings"),
@@ -906,6 +936,53 @@ fn selector_button(
                 .child(display),
         )
         .child(div().text_size(px(9.5)).text_color(theme::text_dim()).child("▾"))
+}
+
+fn render_mic_disconnected_banner(
+    mic_name: &str,
+    cx: &mut Context<MagicMicApp>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(theme::CONTROL_RADIUS)
+        .bg(theme::amber_soft())
+        .border_1()
+        .border_color(theme::with_alpha(theme::AMBER_HEX, 90))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::amber())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(format!(
+                    "Microphone disconnected — waiting for {mic_name} to reconnect automatically."
+                )),
+        )
+        .child(
+            div()
+                .id("mic-disconnected-switch-btn")
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .bg(theme::amber())
+                .text_color(theme::base_bg())
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .text_tooltip("Choose a different microphone instead of waiting for the disconnected one to return.")
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.refresh_devices_silently();
+                    app.open_popover = Some(PopoverKind::InputDevice);
+                    cx.notify();
+                }))
+                .child("Switch Mic"),
+        )
 }
 
 fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
@@ -1107,7 +1184,9 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                         } else {
                             theme::text_dim()
                         })
-                        .text_tooltip(if m.xruns > 0 {
+                        .text_tooltip(if m.xruns > 0 && m.had_disconnect_since_reset {
+                            "Audio dropouts detected — at least one mic disconnect occurred since last reset, which can cause brief drops. Click to reset counter."
+                        } else if m.xruns > 0 {
                             "Audio dropouts detected (your CPU/GPU or audio device briefly fell behind). Click to reset counter."
                         } else {
                             "Audio dropouts count. Should stay at 0; spikes mean your PC or audio device briefly fell behind."
@@ -1116,6 +1195,7 @@ fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl 
                             d.cursor_pointer().on_click(cx.listener(|app, _, _, cx| {
                                 app.engine.meters.reset_xruns();
                                 app.meters.xruns = 0;
+                                app.meters.had_disconnect_since_reset = false;
                                 cx.notify();
                             }))
                         })

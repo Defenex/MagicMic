@@ -1,7 +1,7 @@
 use crate::{AudioDeviceInfo, AudioError, DeviceDiscoveryReport};
 use magicmic_core::HardwareCatalog;
 use tracing::{debug, warn};
-use wasapi::{Device, DeviceEnumerator, Direction};
+use wasapi::{Device, DeviceEnumerator, DeviceState, Direction};
 
 /// Known virtual audio cable name fragments (matched case-insensitively).
 const VIRTUAL_CABLE_PATTERNS: &[&str] = &[
@@ -163,6 +163,172 @@ pub fn discover_devices() -> DeviceDiscoveryReport {
         outputs,
         detected_virtual_cable_id,
     }
+}
+
+/// Normalizes a Windows audio endpoint friendly name for fallback matching
+/// across USB port moves (e.g., strips a leading `"2- "` numeric prefix).
+pub(crate) fn normalize_device_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped = if let Some(dash_idx) = trimmed.find("- ") {
+        let prefix = &trimmed[..dash_idx];
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+            trimmed[dash_idx + 2..].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    stripped.to_ascii_lowercase()
+}
+
+/// Selects a matching capture endpoint from active inputs.
+///
+/// Matching order when a preference is given:
+/// 1. Exact endpoint ID match.
+/// 2. Exact case-insensitive friendly name match.
+/// 3. Unique normalized friendly name match (ignoring Windows `"N- "` prefixes).
+///
+/// Never falls back to an unrelated microphone when a specific device is preferred.
+pub(crate) fn select_matching_input(
+    inputs: &[AudioDeviceInfo],
+    preferred_id: Option<&str>,
+    preferred_name: Option<&str>,
+) -> Option<AudioDeviceInfo> {
+    if preferred_id.is_none() && preferred_name.is_none() {
+        return inputs
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| inputs.first())
+            .cloned();
+    }
+
+    if let Some(id) = preferred_id {
+        if let Some(found) = inputs.iter().find(|d| d.id == id) {
+            return Some(found.clone());
+        }
+    }
+
+    if let Some(name) = preferred_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = inputs
+                .iter()
+                .find(|d| d.name.trim().eq_ignore_ascii_case(trimmed))
+            {
+                return Some(found.clone());
+            }
+
+            let target = normalize_device_name(trimmed);
+            if !target.is_empty() {
+                let matches: Vec<&AudioDeviceInfo> = inputs
+                    .iter()
+                    .filter(|d| normalize_device_name(&d.name) == target)
+                    .collect();
+                if matches.len() == 1 {
+                    return Some(matches[0].clone());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves an active WASAPI capture endpoint matching the preferred ID/name
+/// (or the system default when both are `None`).
+///
+/// Always verifies `DeviceState::Active` because `IMMDeviceEnumerator::GetDevice`
+/// succeeds even for unplugged or disabled endpoints.
+pub(crate) fn resolve_capture_device(
+    enumerator: &DeviceEnumerator,
+    preferred_id: Option<&str>,
+    preferred_name: Option<&str>,
+) -> Result<Option<(Device, String, String)>, AudioError> {
+    // 1. Direct ID lookup (must verify direction and Active state).
+    if let Some(id) = preferred_id.filter(|s| !s.is_empty()) {
+        if let Ok(dev) = enumerator.get_device(id) {
+            if dev.get_direction() == Direction::Capture
+                && matches!(dev.get_state(), Ok(DeviceState::Active))
+            {
+                let fallback = preferred_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Input Device");
+                let name = friendly_name(&dev, fallback);
+                return Ok(Some((dev, id.to_string(), name)));
+            }
+        }
+    }
+
+    // 2. Default capture endpoint when no specific device is requested.
+    if preferred_id.is_none() && preferred_name.is_none() {
+        if let Ok(dev) = enumerator.get_default_device(Direction::Capture) {
+            if matches!(dev.get_state(), Ok(DeviceState::Active)) {
+                if let Ok(id) = dev.get_id() {
+                    let name = friendly_name(&dev, "Input Device");
+                    return Ok(Some((dev, id, name)));
+                }
+            }
+        }
+    }
+
+    // 3. Enumerate active capture endpoints and run deterministic fallback matching.
+    let default_id = enumerator
+        .get_default_device(Direction::Capture)
+        .and_then(|d| d.get_id())
+        .ok();
+
+    let collection = match enumerator.get_device_collection(Direction::Capture) {
+        Ok(c) => c,
+        Err(err) => {
+            debug!("No Capture audio endpoints available while resolving: {err}");
+            return Ok(None);
+        }
+    };
+
+    let mut active_inputs = Vec::new();
+    for item in &collection {
+        let device = match item {
+            Ok(d) => d,
+            Err(err) => {
+                debug!("Skipping unreadable Capture endpoint: {err}");
+                continue;
+            }
+        };
+        if !matches!(device.get_state(), Ok(DeviceState::Active)) {
+            continue;
+        }
+        let id = match device.get_id() {
+            Ok(id) => id,
+            Err(err) => {
+                debug!("Skipping Capture endpoint with missing ID: {err}");
+                continue;
+            }
+        };
+        let name = friendly_name(&device, &id);
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        let is_virtual_cable = is_virtual_cable_name(&name);
+        active_inputs.push(AudioDeviceInfo {
+            id,
+            name,
+            is_default,
+            is_virtual_cable,
+            suggested_mic_id: None,
+        });
+    }
+
+    if let Some(matched) = select_matching_input(&active_inputs, preferred_id, preferred_name) {
+        if let Ok(dev) = enumerator.get_device(&matched.id) {
+            if dev.get_direction() == Direction::Capture
+                && matches!(dev.get_state(), Ok(DeviceState::Active))
+            {
+                return Ok(Some((dev, matched.id, matched.name)));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Resolves a specific endpoint ID or falls back to the system default endpoint.

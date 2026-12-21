@@ -225,6 +225,7 @@ impl VoiceChain {
                 active_ai_backend: AiBackendId::Bypass,
                 frame_time_us: elapsed_us,
                 xruns: self.last_snapshot.xruns,
+                had_disconnect_since_reset: self.last_snapshot.had_disconnect_since_reset,
             };
             return false;
         }
@@ -395,6 +396,7 @@ impl VoiceChain {
             active_ai_backend: active_ai,
             frame_time_us: elapsed_us,
             xruns: self.last_snapshot.xruns,
+            had_disconnect_since_reset: self.last_snapshot.had_disconnect_since_reset,
         };
 
         cap_a
@@ -403,9 +405,11 @@ impl VoiceChain {
     fn update_output_meters(&mut self, output_frame: &[f32; FRAME_SIZE]) {
         if let Some(m) = &self.meters {
             let (out_peak_db, out_rms_db) = peak_and_rms_db(output_frame);
+            let snap = m.snapshot();
             self.last_snapshot.output_peak_db = out_peak_db;
             self.last_snapshot.output_rms_db = out_rms_db;
-            self.last_snapshot.xruns = m.snapshot().xruns;
+            self.last_snapshot.xruns = snap.xruns;
+            self.last_snapshot.had_disconnect_since_reset = snap.had_disconnect_since_reset;
             m.update(&self.last_snapshot);
         }
     }

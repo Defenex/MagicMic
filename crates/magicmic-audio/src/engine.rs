@@ -1,4 +1,4 @@
-use crate::devices::{open_device, ComGuard};
+use crate::devices::{resolve_capture_device, ComGuard};
 use crate::resample::{decode_wasapi_bytes_to_mono, MonoResampler};
 use crate::sink::{run_wasapi_render_loop, RenderWorkerCallbacks};
 use crate::{
@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode};
+use wasapi::{
+    DeviceEnumerator, DeviceEventCallbacks, DeviceState, Direction, Role, SampleType, StreamMode,
+};
 
 /// Shared-mode WASAPI capture buffer duration (20 ms in 100 ns units).
 const CAPTURE_BUFFER_HNS: i64 = 200_000;
@@ -26,6 +28,18 @@ const CAPTURE_EVENT_WAIT_MS: u32 = 50;
 const MAX_RECORDED_SAMPLES: usize = (SAMPLE_RATE as usize) * 60;
 /// Duration of one 480-sample DSP frame at 48 kHz (10 ms).
 const FRAME_DURATION: Duration = Duration::from_millis(10);
+/// Initial backoff delay between microphone reconnection attempts.
+const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+/// Maximum backoff delay between microphone reconnection attempts.
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_millis(2000);
+/// Settle delay after a PnP notification so Windows finishes initializing USB audio.
+const USB_SETTLE_DELAY: Duration = Duration::from_millis(200);
+/// Number of consecutive event wait timeouts before checking endpoint state for silent stalls.
+const STALL_CHECK_TIMEOUTS: u32 = 20;
+
+pub(crate) fn next_reconnect_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(RECONNECT_MAX_BACKOFF)
+}
 
 /// Thread-safe status updater mirrored into `Arc<ArcSwap<EngineStatus>>`.
 #[derive(Clone)]
@@ -87,16 +101,59 @@ impl StatusReporter {
             self.target.store(Arc::new(guard.clone()));
         }
     }
+
+    fn set_input_connected(&self, id: String, name: String) {
+        self.input_active.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.input_active = true;
+            guard.input_reconnecting = false;
+            guard.active_input_id = Some(id);
+            guard.active_input_name = Some(name);
+            guard.last_error = None;
+            guard.output_active = self.output_active.load(Ordering::Acquire);
+            guard.monitor_active = self.monitor_active.load(Ordering::Acquire);
+            self.target.store(Arc::new(guard.clone()));
+        }
+    }
+
+    fn set_input_disconnected(&self, reconnecting: bool, err: Option<String>) {
+        self.input_active.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.input_active = false;
+            guard.input_reconnecting = reconnecting;
+            guard.last_error = err;
+            guard.output_active = self.output_active.load(Ordering::Acquire);
+            guard.monitor_active = self.monitor_active.load(Ordering::Acquire);
+            self.target.store(Arc::new(guard.clone()));
+        }
+    }
 }
 
-struct WorkerHandle {
+pub(crate) struct WorkerHandle {
     stop: Arc<AtomicBool>,
+    pub(crate) wake: Option<crossbeam_channel::Sender<()>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
-    fn stop_and_join(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        stop: Arc<AtomicBool>,
+        wake: Option<crossbeam_channel::Sender<()>>,
+        join: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            stop,
+            wake,
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -151,20 +208,37 @@ impl OutputRoute {
 
 fn spawn_capture_worker(
     device_id: Option<String>,
+    device_name: Option<String>,
     producer: rtrb::Producer<f32>,
+    meters: Arc<SharedMeters>,
     reporter: StatusReporter,
 ) -> WorkerHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(4);
+    let wake_for_loop = wake_tx.clone();
 
     let join = thread::Builder::new()
         .name("magicmic-capture".to_string())
         .spawn(move || {
-            run_wasapi_capture_loop(device_id, producer, stop_clone, reporter);
+            run_wasapi_capture_loop(
+                device_id,
+                device_name,
+                producer,
+                meters,
+                stop_clone,
+                wake_for_loop,
+                wake_rx,
+                reporter,
+            );
         })
         .ok();
 
-    WorkerHandle { stop, join }
+    WorkerHandle {
+        stop,
+        wake: Some(wake_tx),
+        join,
+    }
 }
 
 fn spawn_render_route(
@@ -212,7 +286,11 @@ fn spawn_render_route(
         producer: Some(producer),
         expect_audio,
         null_fallback: NullSink::new(SAMPLE_RATE),
-        worker: Some(WorkerHandle { stop, join }),
+        worker: Some(WorkerHandle {
+            stop,
+            wake: None,
+            join,
+        }),
     }
 }
 
@@ -228,181 +306,364 @@ fn validate_capture_format(bits: u16, sample_type: SampleType) -> Result<(), Aud
     }
 }
 
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool, wake_rx: &Receiver<()>) {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::Acquire) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match wake_rx.recv_timeout(remaining) {
+            Ok(()) => {
+                while wake_rx.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn wait_for_reconnect(backoff: &mut Duration, stop: &AtomicBool, wake_rx: &Receiver<()>) {
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    match wake_rx.recv_timeout(*backoff) {
+        Ok(()) => {
+            while wake_rx.try_recv().is_ok() {}
+            if !stop.load(Ordering::Acquire) {
+                *backoff = RECONNECT_INITIAL_BACKOFF;
+                sleep_interruptible(USB_SETTLE_DELAY, stop, wake_rx);
+            }
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            *backoff = next_reconnect_backoff(*backoff);
+        }
+        Err(RecvTimeoutError::Disconnected) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_wasapi_capture_loop(
-    device_id: Option<String>,
+    preferred_id: Option<String>,
+    preferred_name: Option<String>,
     mut producer: rtrb::Producer<f32>,
+    meters: Arc<SharedMeters>,
     stop: Arc<AtomicBool>,
+    wake_tx: crossbeam_channel::Sender<()>,
+    wake_rx: Receiver<()>,
     reporter: StatusReporter,
 ) {
-    // Declare ComGuard FIRST so all COM objects drop before CoUninitialize.
+    // Declare ComGuard FIRST so DeviceEventRegistration, DeviceEnumerator, and all
+    // per-stream COM objects drop in reverse order before CoUninitialize.
     let _com = ComGuard::init_mta();
 
-    let init = (|| -> Result<_, AudioError> {
-        let enumerator = DeviceEnumerator::new()
-            .map_err(|e| AudioError::Backend(format!("WASAPI enumerator failed: {e}")))?;
-        let device = open_device(&enumerator, Direction::Capture, device_id.as_deref())?;
-        let mut client = device
-            .get_iaudioclient()
-            .map_err(|e| AudioError::DeviceUnavailable(format!("activate capture client: {e}")))?;
-        let mix_fmt = client
-            .get_mixformat()
-            .map_err(|e| AudioError::Backend(format!("get capture mix format: {e}")))?;
-
-        let sample_type = mix_fmt
-            .get_subformat()
-            .map_err(|e| AudioError::Backend(format!("unsupported capture subformat: {e}")))?;
-        let bits = mix_fmt.get_bitspersample();
-        let channels = mix_fmt.get_nchannels();
-        let device_rate = mix_fmt.get_samplespersec();
-        let block_align = mix_fmt.get_blockalign() as usize;
-        validate_capture_format(bits, sample_type)?;
-
-        let mode = StreamMode::EventsShared {
-            autoconvert: false,
-            buffer_duration_hns: CAPTURE_BUFFER_HNS,
-        };
-        client
-            .initialize_client(&mix_fmt, Direction::Capture, mode, None)
-            .map_err(|e| AudioError::DeviceUnavailable(format!("init capture client: {e}")))?;
-
-        let event = client
-            .set_get_eventhandle()
-            .map_err(|e| AudioError::Backend(format!("capture event handle: {e}")))?;
-        let capture_client = client
-            .get_audiocaptureclient()
-            .map_err(|e| AudioError::Backend(format!("get IAudioCaptureClient: {e}")))?;
-        let buffer_frames = client
-            .get_buffer_size()
-            .map_err(|e| AudioError::Backend(format!("get capture buffer size: {e}")))?;
-
-        let resampler = MonoResampler::new(device_rate, SAMPLE_RATE)?;
-
-        Ok((
-            client,
-            event,
-            capture_client,
-            buffer_frames,
-            device_rate,
-            channels,
-            bits,
-            sample_type,
-            block_align,
-            resampler,
-        ))
-    })();
-
-    let (
-        client,
-        event,
-        capture_client,
-        buffer_frames,
-        device_rate,
-        channels,
-        bits,
-        sample_type,
-        block_align,
-        mut resampler,
-    ) = match init {
-        Ok(parts) => parts,
+    let enumerator = match DeviceEnumerator::new() {
+        Ok(e) => e,
         Err(err) => {
-            reporter.input_active.store(false, Ordering::Release);
-            let msg = err.to_string();
-            warn!("Capture unavailable: {msg}");
-            reporter.set_error(Some(msg));
+            let msg = format!("WASAPI enumerator failed: {err}");
+            warn!("{msg}");
+            reporter.set_input_disconnected(false, Some(msg));
             return;
         }
     };
 
-    if let Err(e) = client.start_stream() {
-        reporter.input_active.store(false, Ordering::Release);
-        let msg = format!("start capture stream: {e}");
-        warn!("{msg}");
-        reporter.set_error(Some(msg));
-        return;
+    let active_stream_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stream_invalidated = Arc::new(AtomicBool::new(false));
+    let following_default = preferred_id.is_none() && preferred_name.is_none();
+
+    let mut callbacks = DeviceEventCallbacks::new();
+    {
+        let active_id = Arc::clone(&active_stream_id);
+        let invalidated = Arc::clone(&stream_invalidated);
+        let wake = wake_tx.clone();
+        callbacks.set_device_state_callback(move |device_id, state| {
+            if state != DeviceState::Active {
+                let guard = active_id.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_deref() == Some(device_id.as_str()) {
+                    invalidated.store(true, Ordering::Release);
+                }
+            }
+            let _ = wake.try_send(());
+        });
+    }
+    {
+        let wake = wake_tx.clone();
+        callbacks.set_device_added_callback(move |_device_id| {
+            let _ = wake.try_send(());
+        });
+    }
+    {
+        let active_id = Arc::clone(&active_stream_id);
+        let invalidated = Arc::clone(&stream_invalidated);
+        let wake = wake_tx.clone();
+        callbacks.set_device_removed_callback(move |device_id| {
+            let guard = active_id.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() == Some(device_id.as_str()) {
+                invalidated.store(true, Ordering::Release);
+            }
+            let _ = wake.try_send(());
+        });
+    }
+    {
+        let active_id = Arc::clone(&active_stream_id);
+        let invalidated = Arc::clone(&stream_invalidated);
+        let wake = wake_tx.clone();
+        callbacks.set_default_device_callback(move |direction, role, new_id| {
+            if direction == Direction::Capture && role == Role::Console && following_default {
+                let guard = active_id.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_deref() != new_id.as_deref() {
+                    invalidated.store(true, Ordering::Release);
+                    let _ = wake.try_send(());
+                }
+            }
+        });
     }
 
-    info!(
-        "WASAPI capture active: {} Hz, {} ch, {:?} {}-bit",
-        device_rate, channels, sample_type, bits
-    );
-    reporter.input_active.store(true, Ordering::Release);
-    reporter.set_error(None);
+    let _registration = match enumerator.register_notification_callback(callbacks) {
+        Ok(reg) => Some(reg),
+        Err(err) => {
+            warn!("Failed to register WASAPI device notifications (falling back to timer polling): {err}");
+            None
+        }
+    };
 
-    let mut raw_buf = vec![0u8; buffer_frames as usize * block_align.max(1) * 2];
-    let mut mono_buf = Vec::with_capacity(buffer_frames as usize * 2);
-    let mut resampled_buf = Vec::with_capacity(FRAME_SIZE * 4);
+    let mut backoff = RECONNECT_INITIAL_BACKOFF;
+    let mut last_resolved_id = preferred_id.clone();
+    let mut last_resolved_name = preferred_name.clone();
+    let mut logged_disconnect = false;
 
     while !stop.load(Ordering::Acquire) {
-        if event.wait_for_event(CAPTURE_EVENT_WAIT_MS).is_err() {
+        let resolved = match resolve_capture_device(
+            &enumerator,
+            last_resolved_id.as_deref(),
+            last_resolved_name.as_deref(),
+        ) {
+            Ok(dev) => dev,
+            Err(err) => {
+                meters.reset_levels();
+                if !logged_disconnect {
+                    warn!("Capture device resolution error: {err}");
+                    logged_disconnect = true;
+                }
+                reporter.set_input_disconnected(
+                    true,
+                    Some("Waiting for microphone to reconnect".to_string()),
+                );
+                wait_for_reconnect(&mut backoff, &stop, &wake_rx);
+                continue;
+            }
+        };
+
+        let Some((device, resolved_id, resolved_name)) = resolved else {
+            meters.reset_levels();
+            if !logged_disconnect {
+                warn!("Waiting for microphone to reconnect");
+                logged_disconnect = true;
+            }
+            reporter.set_input_disconnected(
+                true,
+                Some("Waiting for microphone to reconnect".to_string()),
+            );
+            wait_for_reconnect(&mut backoff, &stop, &wake_rx);
             continue;
-        }
+        };
+
+        *active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved_id.clone());
+        stream_invalidated.store(false, Ordering::Release);
+
+        let stream_outcome: Result<Option<String>, AudioError> = (|| {
+            let mut client = device.get_iaudioclient().map_err(|e| {
+                AudioError::DeviceUnavailable(format!("activate capture client: {e}"))
+            })?;
+            let mix_fmt = client
+                .get_mixformat()
+                .map_err(|e| AudioError::Backend(format!("get capture mix format: {e}")))?;
+
+            let sample_type = mix_fmt
+                .get_subformat()
+                .map_err(|e| AudioError::Backend(format!("unsupported capture subformat: {e}")))?;
+            let bits = mix_fmt.get_bitspersample();
+            let channels = mix_fmt.get_nchannels();
+            let device_rate = mix_fmt.get_samplespersec();
+            let block_align = mix_fmt.get_blockalign() as usize;
+            validate_capture_format(bits, sample_type)?;
+
+            let mode = StreamMode::EventsShared {
+                autoconvert: false,
+                buffer_duration_hns: CAPTURE_BUFFER_HNS,
+            };
+            client
+                .initialize_client(&mix_fmt, Direction::Capture, mode, None)
+                .map_err(|e| AudioError::DeviceUnavailable(format!("init capture client: {e}")))?;
+
+            let event = client
+                .set_get_eventhandle()
+                .map_err(|e| AudioError::Backend(format!("capture event handle: {e}")))?;
+            let capture_client = client
+                .get_audiocaptureclient()
+                .map_err(|e| AudioError::Backend(format!("get IAudioCaptureClient: {e}")))?;
+            let buffer_frames = client
+                .get_buffer_size()
+                .map_err(|e| AudioError::Backend(format!("get capture buffer size: {e}")))?;
+
+            let mut resampler = MonoResampler::new(device_rate, SAMPLE_RATE)?;
+
+            client
+                .start_stream()
+                .map_err(|e| AudioError::Backend(format!("start capture stream: {e}")))?;
+
+            backoff = RECONNECT_INITIAL_BACKOFF;
+            logged_disconnect = false;
+            if preferred_id.is_some() || preferred_name.is_some() {
+                last_resolved_id = Some(resolved_id.clone());
+                last_resolved_name = Some(resolved_name.clone());
+            }
+
+            info!(
+                "WASAPI capture active ({resolved_name}): {} Hz, {} ch, {:?} {}-bit",
+                device_rate, channels, sample_type, bits
+            );
+            reporter.set_input_connected(resolved_id.clone(), resolved_name.clone());
+
+            let mut raw_buf = vec![0u8; buffer_frames as usize * block_align.max(1) * 2];
+            let mut mono_buf = Vec::with_capacity(buffer_frames as usize * 2);
+            let mut resampled_buf = Vec::with_capacity(FRAME_SIZE * 4);
+            let mut consecutive_timeouts: u32 = 0;
+            let mut disconnect_reason: Option<String> = None;
+
+            while !stop.load(Ordering::Acquire) {
+                if stream_invalidated.load(Ordering::Acquire) {
+                    disconnect_reason =
+                        Some("Microphone disconnected — waiting to reconnect".to_string());
+                    break;
+                }
+
+                if event.wait_for_event(CAPTURE_EVENT_WAIT_MS).is_err() {
+                    if stream_invalidated.load(Ordering::Acquire) {
+                        disconnect_reason =
+                            Some("Microphone disconnected — waiting to reconnect".to_string());
+                        break;
+                    }
+                    consecutive_timeouts += 1;
+                    if consecutive_timeouts >= STALL_CHECK_TIMEOUTS {
+                        consecutive_timeouts = 0;
+                        if !matches!(device.get_state(), Ok(DeviceState::Active)) {
+                            disconnect_reason =
+                                Some("Microphone disconnected — waiting to reconnect".to_string());
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                consecutive_timeouts = 0;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if stream_invalidated.load(Ordering::Acquire) {
+                    disconnect_reason =
+                        Some("Microphone disconnected — waiting to reconnect".to_string());
+                    break;
+                }
+
+                let mut read_failed = false;
+                loop {
+                    let next_frames = match capture_client.get_next_packet_size() {
+                        Ok(Some(n)) => n,
+                        Ok(None) => 0,
+                        Err(e) => {
+                            warn!("Capture device disconnected: {e}");
+                            disconnect_reason = Some(format!("capture device disconnected: {e}"));
+                            read_failed = true;
+                            break;
+                        }
+                    };
+                    if next_frames == 0 {
+                        break;
+                    }
+
+                    let needed_bytes = next_frames as usize * block_align;
+                    if raw_buf.len() < needed_bytes {
+                        raw_buf.resize(needed_bytes, 0);
+                    }
+
+                    let (frames_read, info) =
+                        match capture_client.read_from_device(&mut raw_buf[..needed_bytes]) {
+                            Ok(res) => res,
+                            Err(e) => {
+                                warn!("Capture read error: {e}");
+                                disconnect_reason = Some(format!("capture read error: {e}"));
+                                read_failed = true;
+                                break;
+                            }
+                        };
+                    if frames_read == 0 {
+                        break;
+                    }
+
+                    let bytes_read = frames_read as usize * block_align;
+                    if info.flags.silent {
+                        mono_buf.clear();
+                        mono_buf.resize(frames_read as usize, 0.0);
+                    } else {
+                        decode_wasapi_bytes_to_mono(
+                            &raw_buf[..bytes_read],
+                            channels as usize,
+                            bits,
+                            sample_type,
+                            &mut mono_buf,
+                        );
+                    }
+
+                    resampled_buf.clear();
+                    if let Err(e) = resampler.process_append(&mono_buf, &mut resampled_buf) {
+                        warn!("Capture resample error: {e}");
+                        break;
+                    }
+                    if !resampled_buf.is_empty() {
+                        let _ = producer.push_partial_slice(&resampled_buf);
+                    }
+                }
+
+                if read_failed {
+                    break;
+                }
+            }
+
+            let _ = client.stop_stream();
+            Ok(disconnect_reason)
+        })();
+
+        // Clear active stream ID and ensure all per-stream COM objects (including `device`)
+        // are dropped before sleeping or reconnecting.
+        *active_stream_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(device);
+        meters.reset_levels();
+
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        loop {
-            let next_frames = match capture_client.get_next_packet_size() {
-                Ok(Some(n)) => n,
-                Ok(None) => 0,
-                Err(e) => {
-                    warn!("Capture device disconnected: {e}");
-                    reporter.input_active.store(false, Ordering::Release);
-                    reporter.set_error(Some(format!("capture device disconnected: {e}")));
-                    let _ = client.stop_stream();
-                    return;
-                }
-            };
-            if next_frames == 0 {
-                break;
-            }
-
-            let needed_bytes = next_frames as usize * block_align;
-            if raw_buf.len() < needed_bytes {
-                raw_buf.resize(needed_bytes, 0);
-            }
-
-            let (frames_read, info) = match capture_client.read_from_device(&mut raw_buf[..needed_bytes]) {
-                Ok(res) => res,
-                Err(e) => {
-                    warn!("Capture read error: {e}");
-                    reporter.input_active.store(false, Ordering::Release);
-                    reporter.set_error(Some(format!("capture read error: {e}")));
-                    let _ = client.stop_stream();
-                    return;
-                }
-            };
-            if frames_read == 0 {
-                break;
-            }
-
-            let bytes_read = frames_read as usize * block_align;
-            if info.flags.silent {
-                mono_buf.clear();
-                mono_buf.resize(frames_read as usize, 0.0);
-            } else {
-                decode_wasapi_bytes_to_mono(
-                    &raw_buf[..bytes_read],
-                    channels as usize,
-                    bits,
-                    sample_type,
-                    &mut mono_buf,
-                );
-            }
-
-            resampled_buf.clear();
-            if let Err(e) = resampler.process_append(&mono_buf, &mut resampled_buf) {
-                warn!("Capture resample error: {e}");
-                break;
-            }
-            if !resampled_buf.is_empty() {
-                let _ = producer.push_partial_slice(&resampled_buf);
-            }
+        if stream_outcome.is_ok() {
+            meters.mark_disconnect();
         }
+
+        let err_msg = match stream_outcome {
+            Ok(reason) => {
+                reason.unwrap_or_else(|| "Microphone disconnected — waiting to reconnect".to_string())
+            }
+            Err(err) => err.to_string(),
+        };
+        if !logged_disconnect {
+            warn!("{err_msg}");
+            logged_disconnect = true;
+        }
+        reporter.set_input_disconnected(true, Some(err_msg));
+        wait_for_reconnect(&mut backoff, &stop, &wake_rx);
     }
 
-    let _ = client.stop_stream();
-    reporter.input_active.store(false, Ordering::Release);
-    reporter.publish();
+    reporter.set_input_disconnected(false, None);
     debug!("WASAPI capture loop exited cleanly");
 }
 
@@ -436,6 +697,10 @@ fn run_engine_worker(mut ctx: EngineContext) {
     let mut frame = [0.0_f32; FRAME_SIZE];
     let mut audition_frame = [0.0_f32; FRAME_SIZE];
     let mut next_audition_tick = Instant::now();
+    let mut last_input_active = ctx.reporter.input_active.load(Ordering::Acquire);
+    if ctx.use_wasapi {
+        ctx.output_route.set_expect_audio(last_input_active);
+    }
 
     let mut running = true;
     while running {
@@ -458,6 +723,14 @@ fn run_engine_worker(mut ctx: EngineContext) {
         }
         if !running {
             break;
+        }
+
+        if ctx.use_wasapi {
+            let input_active = ctx.reporter.input_active.load(Ordering::Acquire);
+            if input_active != last_input_active {
+                last_input_active = input_active;
+                ctx.output_route.set_expect_audio(input_active);
+            }
         }
 
         // 2. Pull updated DSP parameters lock-free when swapped by the UI.
@@ -593,25 +866,35 @@ fn handle_single_cmd(
     next_audition_tick: &mut Instant,
 ) -> bool {
     match cmd {
-        EngineCommand::SetInputDevice(id) => {
+        EngineCommand::SetInputDevice { id, name } => {
+            if ctx.use_wasapi {
+                ctx.output_route.set_expect_audio(false);
+            }
             if let Some(mut w) = ctx.capture_worker.take() {
                 w.stop_and_join();
             }
             if ctx.use_wasapi {
                 let (prod, cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
                 ctx.capture_rx = cons;
-                ctx.capture_worker = Some(spawn_capture_worker(id, prod, ctx.reporter.clone()));
+                ctx.capture_worker = Some(spawn_capture_worker(
+                    id,
+                    name,
+                    prod,
+                    Arc::clone(&ctx.meters),
+                    ctx.reporter.clone(),
+                ));
             }
         }
         EngineCommand::SetOutputDevice(id) => {
             ctx.output_route.stop();
             if ctx.use_wasapi {
                 let active = Arc::clone(&ctx.reporter.output_active);
+                let expect_audio = ctx.reporter.input_active.load(Ordering::Acquire);
                 ctx.output_route = spawn_render_route(
                     "magicmic-output",
                     id,
                     false,
-                    true,
+                    expect_audio,
                     active,
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
@@ -690,6 +973,7 @@ fn handle_single_cmd(
 pub(crate) fn start_engine(
     initial_params: ChainParams,
     input_device_id: Option<String>,
+    input_device_name: Option<String>,
     output_device_id: Option<String>,
     monitor_device_id: Option<String>,
 ) -> AudioEngineHandle {
@@ -707,7 +991,9 @@ pub(crate) fn start_engine(
     let (cap_prod, cap_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let capture_worker = Some(spawn_capture_worker(
         input_device_id,
+        input_device_name,
         cap_prod,
+        Arc::clone(&meters),
         reporter.clone(),
     ));
 
@@ -715,7 +1001,7 @@ pub(crate) fn start_engine(
         "magicmic-output",
         output_device_id,
         false,
-        true,
+        false,
         Arc::clone(&reporter.output_active),
         Arc::clone(&meters),
         reporter.clone(),
@@ -825,12 +1111,14 @@ impl AudioEngine {
     pub fn start(
         initial_params: ChainParams,
         input_device_id: Option<String>,
+        input_device_name: Option<String>,
         output_device_id: Option<String>,
         monitor_device_id: Option<String>,
     ) -> AudioEngineHandle {
         start_engine(
             initial_params,
             input_device_id,
+            input_device_name,
             output_device_id,
             monitor_device_id,
         )

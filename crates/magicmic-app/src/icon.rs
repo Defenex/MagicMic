@@ -1,5 +1,15 @@
 /// Generates a crisp anti-aliased RGBA microphone badge icon (no external .ico required).
 pub fn generate_mic_icon_rgba(size: u32) -> Vec<u8> {
+    generate_mic_icon_rgba_styled(size, false)
+}
+
+/// Generates an amber-tinted disconnected variant of the microphone badge icon
+/// with a warning dot in the bottom-right corner for clear tray visibility at 16x16.
+pub fn generate_mic_icon_disconnected_rgba(size: u32) -> Vec<u8> {
+    generate_mic_icon_rgba_styled(size, true)
+}
+
+fn generate_mic_icon_rgba_styled(size: u32, disconnected: bool) -> Vec<u8> {
     let s = size.max(1);
     let mut pixels = vec![0u8; (s as usize) * (s as usize) * 4];
     let inv = 1.0 / s as f32;
@@ -16,7 +26,7 @@ pub fn generate_mic_icon_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..2 {
                     let u = (x as f32 + 0.25 + 0.5 * sx as f32) * inv;
                     let v = (y as f32 + 0.25 + 0.5 * sy as f32) * inv;
-                    let (r, g, b, a) = sample_mic_icon(u, v);
+                    let (r, g, b, a) = sample_mic_icon_styled(u, v, disconnected);
                     acc_r += r * a;
                     acc_g += g * a;
                     acc_b += b * a;
@@ -139,7 +149,27 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     (mx * mx + my * my).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-fn sample_mic_icon(u: f32, v: f32) -> (f32, f32, f32, f32) {
+fn sample_mic_icon_styled(u: f32, v: f32, disconnected: bool) -> (f32, f32, f32, f32) {
+    let (accent_r, accent_g, accent_b) = if disconnected {
+        (0xF5 as f32 / 255.0, 0x9E as f32 / 255.0, 0x0B as f32 / 255.0)
+    } else {
+        (0x38 as f32 / 255.0, 0xBD as f32 / 255.0, 0xF8 as f32 / 255.0)
+    };
+
+    if disconnected {
+        let dx = u - 0.76;
+        let dy = v - 0.76;
+        let badge_dot_dist = (dx * dx + dy * dy).sqrt();
+        if badge_dot_dist <= 0.20 {
+            return if badge_dot_dist <= 0.15 {
+                (accent_r, accent_g, accent_b, 1.0)
+            } else {
+                // Dark ring matching background (~#14171E)
+                (0x14 as f32 / 255.0, 0x17 as f32 / 255.0, 0x1E as f32 / 255.0, 1.0)
+            };
+        }
+    }
+
     let cx = u - 0.5;
     let cy = v - 0.5;
 
@@ -149,17 +179,17 @@ fn sample_mic_icon(u: f32, v: f32) -> (f32, f32, f32, f32) {
         return (0.0, 0.0, 0.0, 0.0);
     }
 
-    // Subtle dark gradient background (#181B22 -> #111318) with cyan ring
+    // Subtle dark gradient background (#181B22 -> #111318) with accent ring
     let t = v.clamp(0.0, 1.0);
     let mut r = 0.11 - 0.03 * t;
     let mut g = 0.13 - 0.03 * t;
     let mut b = 0.17 - 0.03 * t;
 
     if badge_d > -0.045 {
-        // Studio cyan border highlight
-        r = 0x38 as f32 / 255.0;
-        g = 0xBD as f32 / 255.0;
-        b = 0xF8 as f32 / 255.0;
+        // Studio cyan (or amber when disconnected) border highlight
+        r = accent_r;
+        g = accent_g;
+        b = accent_b;
     }
 
     // Mic capsule (centered slightly high)
@@ -176,11 +206,11 @@ fn sample_mic_icon(u: f32, v: f32) -> (f32, f32, f32, f32) {
     let in_base = sd_rounded_box(cx, v - 0.81, 0.16, 0.034, 0.028) <= 0.0;
 
     if in_capsule {
-        // Crisp cyan capsule with subtle top sheen
+        // Crisp accent capsule with subtle top sheen
         let sheen = (1.0 - ((v - 0.18) / 0.35).clamp(0.0, 1.0)) * 0.16;
-        r = (0x38 as f32 / 255.0 + sheen).min(1.0);
-        g = (0xBD as f32 / 255.0 + sheen).min(1.0);
-        b = (0xF8 as f32 / 255.0 + sheen * 0.5).min(1.0);
+        r = (accent_r + sheen).min(1.0);
+        g = (accent_g + sheen).min(1.0);
+        b = (accent_b + sheen * 0.5).min(1.0);
     } else if in_cradle || in_stem || in_base {
         // Crisp light studio silver (#E6EAF2)
         r = 0xE6 as f32 / 255.0;
@@ -207,6 +237,20 @@ mod tests {
         let center_idx = ((12 * 32 + 16) * 4) as usize;
         assert_eq!(rgba[center_idx + 3], 255);
         assert!(rgba[center_idx + 2] > rgba[center_idx]);
+    }
+
+    #[test]
+    fn disconnected_mic_icon_rgba_is_amber_tinted() {
+        let rgba = generate_mic_icon_disconnected_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+
+        // Top-left corner pixel should remain transparent outside rounded badge.
+        assert_eq!(rgba[3], 0);
+
+        // Capsule center pixel (row 12, col 16) should be opaque and strongly amber (r > b).
+        let center_idx = ((12 * 32 + 16) * 4) as usize;
+        assert_eq!(rgba[center_idx + 3], 255);
+        assert!(rgba[center_idx] > rgba[center_idx + 2]);
     }
 
     #[test]

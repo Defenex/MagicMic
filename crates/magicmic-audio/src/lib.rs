@@ -73,7 +73,10 @@ pub enum CaptureMode {
 
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
-    SetInputDevice(Option<String>),
+    SetInputDevice {
+        id: Option<String>,
+        name: Option<String>,
+    },
     SetOutputDevice(Option<String>),
     SetMonitorDevice(Option<String>),
     SetLiveMonitor(bool),
@@ -90,6 +93,9 @@ pub enum EngineCommand {
 pub struct EngineStatus {
     pub running: bool,
     pub input_active: bool,
+    pub input_reconnecting: bool,
+    pub active_input_id: Option<String>,
+    pub active_input_name: Option<String>,
     pub output_active: bool,
     pub monitor_active: bool,
     pub last_error: Option<String>,
@@ -102,6 +108,9 @@ impl Default for EngineStatus {
         Self {
             running: false,
             input_active: false,
+            input_reconnecting: false,
+            active_input_id: None,
+            active_input_name: None,
             output_active: false,
             monitor_active: false,
             last_error: None,
@@ -297,6 +306,7 @@ mod tests {
         let handle = AudioEngine::start(
             ChainParams::default(),
             Some("missing-mic-id".to_string()),
+            None,
             None,
             None,
         );
@@ -540,5 +550,123 @@ mod tests {
 
         handle.commands.send(EngineCommand::Shutdown).unwrap();
         join.join().unwrap();
+    }
+
+    fn test_device(id: &str, name: &str, is_default: bool) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_default,
+            is_virtual_cable: false,
+            suggested_mic_id: None,
+        }
+    }
+
+    #[test]
+    fn normalize_device_name_strips_windows_numeric_prefix() {
+        assert_eq!(
+            devices::normalize_device_name("2- Microphone (Elgato Wave:3)"),
+            "microphone (elgato wave:3)"
+        );
+        assert_eq!(devices::normalize_device_name("12- Shure MV7"), "shure mv7");
+        assert_eq!(
+            devices::normalize_device_name("Non-Numeric- Mic"),
+            "non-numeric- mic"
+        );
+        assert_eq!(
+            devices::normalize_device_name("  Microphone (Elgato Wave:3)  "),
+            "microphone (elgato wave:3)"
+        );
+        assert_eq!(devices::normalize_device_name("- Mic"), "- mic");
+    }
+
+    #[test]
+    fn select_matching_input_prefers_exact_id_then_name_then_unique_normalized_without_hijacking() {
+        // Exact ID wins even if the friendly name changed.
+        let inputs = vec![
+            test_device("id-1", "Renamed Mic", false),
+            test_device("id-2", "Shure MV7", true),
+        ];
+        assert_eq!(
+            devices::select_matching_input(&inputs, Some("id-1"), Some("Shure MV7"))
+                .map(|d| d.id),
+            Some("id-1".to_string())
+        );
+
+        // Exact case-insensitive friendly name matches across port move (new ID).
+        assert_eq!(
+            devices::select_matching_input(&inputs, Some("old-id"), Some("shure mv7"))
+                .map(|d| d.id),
+            Some("id-2".to_string())
+        );
+
+        // Unique normalized name matches when Windows adds a `"2- "` prefix.
+        let prefixed = vec![
+            test_device("id-new", "2- Microphone (Elgato Wave:3)", false),
+            test_device("id-other", "Headset Microphone", true),
+        ];
+        assert_eq!(
+            devices::select_matching_input(
+                &prefixed,
+                Some("old-id"),
+                Some("Microphone (Elgato Wave:3)")
+            )
+            .map(|d| d.id),
+            Some("id-new".to_string())
+        );
+
+        // Ambiguous normalized names return None instead of guessing.
+        let ambiguous = vec![
+            test_device("id-a", "2- Shure MV7", false),
+            test_device("id-b", "3- Shure MV7", true),
+        ];
+        assert!(devices::select_matching_input(&ambiguous, Some("old-id"), Some("Shure MV7"))
+            .is_none());
+
+        // Unrelated microphone is never hijacked when a preferred device is missing.
+        let unrelated = vec![test_device("id-webcam", "Webcam Mic", true)];
+        assert!(
+            devices::select_matching_input(&unrelated, Some("old-id"), Some("Shure MV7")).is_none()
+        );
+
+        // When no device is preferred, default wins.
+        assert_eq!(
+            devices::select_matching_input(&inputs, None, None).map(|d| d.id),
+            Some("id-2".to_string())
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps_at_2000ms() {
+        let mut b = Duration::from_millis(250);
+        b = engine::next_reconnect_backoff(b);
+        assert_eq!(b, Duration::from_millis(500));
+        b = engine::next_reconnect_backoff(b);
+        assert_eq!(b, Duration::from_millis(1000));
+        b = engine::next_reconnect_backoff(b);
+        assert_eq!(b, Duration::from_millis(2000));
+        b = engine::next_reconnect_backoff(b);
+        assert_eq!(b, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn worker_handle_stop_and_join_wakes_sleeping_worker_quickly() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(4);
+        let join = std::thread::spawn(move || {
+            while !stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = wake_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let mut worker = engine::WorkerHandle::new_for_test(stop, Some(wake_tx), join);
+        let start = std::time::Instant::now();
+        worker.stop_and_join();
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "stop_and_join took {:?}",
+            start.elapsed()
+        );
     }
 }

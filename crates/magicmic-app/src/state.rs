@@ -285,6 +285,7 @@ pub struct MagicMicApp {
     pub input_hold_at: Instant,
     pub output_hold_at: Instant,
     pub engine_status: EngineStatus,
+    pub saw_input_disconnect: bool,
     pub live_monitor: bool,
     pub autostart_active: bool,
     pub open_popover: Option<PopoverKind>,
@@ -352,6 +353,7 @@ impl MagicMicApp {
         let initial_hardware = profile.hardware.clone();
         let baseline = catalog.compute_baseline(&initial_hardware);
         let engine_status = engine.status();
+        let saw_input_disconnect = engine_status.input_reconnecting;
         let saved_chain = profile.chain.clone();
         let draft = profile.chain.clone();
         let show_first_launch_modal =
@@ -371,6 +373,7 @@ impl MagicMicApp {
             input_hold_at: now,
             output_hold_at: now,
             engine_status,
+            saw_input_disconnect,
             live_monitor: false,
             autostart_active: autostart::sync_if_enabled(),
             open_popover: None,
@@ -472,7 +475,44 @@ impl MagicMicApp {
         }
 
         self.meters = snap;
-        self.engine_status = self.engine.status();
+        let prev_reconnecting = self.engine_status.input_reconnecting;
+        let status = self.engine.status();
+        self.engine_status = status.clone();
+        self.tray.set_mic_disconnected(status.input_reconnecting);
+
+        if status.input_reconnecting && !prev_reconnecting {
+            self.saw_input_disconnect = true;
+            self.input_peak_hold_db = -90.0;
+            self.output_peak_hold_db = -90.0;
+            if self.cancel_active_wizard_recording_on_disconnect() {
+                self.set_toast("Microphone disconnected — recording cancelled. Reconnect to retry.");
+            } else if self.screen == AppScreen::Wizard {
+                let msg = {
+                    let mic_name = self
+                        .profile
+                        .input_device_name
+                        .as_deref()
+                        .unwrap_or("microphone");
+                    format!("Microphone disconnected — waiting for {mic_name} to reconnect...")
+                };
+                self.set_toast(msg);
+            }
+        } else if status.input_active && self.saw_input_disconnect {
+            self.saw_input_disconnect = false;
+            self.refresh_devices_silently();
+            self.sync_reconnected_input_device(&status);
+            let msg = {
+                let name = status
+                    .active_input_name
+                    .as_deref()
+                    .or(self.profile.input_device_name.as_deref())
+                    .unwrap_or("microphone");
+                format!("Reconnected to {name}")
+            };
+            self.set_toast(msg);
+        } else if status.input_active && self.sync_reconnected_input_device(&status) {
+            self.refresh_devices_silently();
+        }
 
         // Auto-finish 4-second room silence capture.
         if self.recording_silence {
@@ -580,6 +620,54 @@ impl MagicMicApp {
         self.set_toast("Loaded mic baseline preset (click Save to keep)");
     }
 
+    pub fn refresh_devices_silently(&mut self) {
+        self.devices = discover_devices();
+    }
+
+    pub fn sync_reconnected_input_device(&mut self, status: &EngineStatus) -> bool {
+        if !status.input_active
+            || (self.profile.input_device_id.is_none() && self.profile.input_device_name.is_none())
+        {
+            return false;
+        }
+        if let (Some(active_id), Some(active_name)) =
+            (&status.active_input_id, &status.active_input_name)
+        {
+            if self.profile.input_device_id.as_deref() != Some(active_id.as_str())
+                || self.profile.input_device_name.as_deref() != Some(active_name.as_str())
+            {
+                self.profile.input_device_id = Some(active_id.clone());
+                self.profile.input_device_name = Some(active_name.clone());
+                self.save_profile_metadata_only();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel_active_wizard_recording_on_disconnect(&mut self) -> bool {
+        if self.gain_checking
+            || self.recording_silence
+            || self.typing_active
+            || self.recording_speech
+        {
+            self.gain_checking = false;
+            self.recording_silence = false;
+            self.silence_started_at = None;
+            self.typing_active = false;
+            self.typing_started_at = None;
+            self.typing_input.clear();
+            self.recording_speech = false;
+            self.speech_started_at = None;
+            let _ = self
+                .engine
+                .commands
+                .try_send(EngineCommand::SetCaptureMode(CaptureMode::Idle));
+            return true;
+        }
+        false
+    }
+
     pub fn rescan_devices(&mut self) {
         self.devices = discover_devices();
         self.auto_select_devices_if_missing();
@@ -601,10 +689,10 @@ impl MagicMicApp {
             {
                 self.profile.input_device_id = Some(dev.id.clone());
                 self.profile.input_device_name = Some(dev.name.clone());
-                let _ = self
-                    .engine
-                    .commands
-                    .try_send(EngineCommand::SetInputDevice(Some(dev.id.clone())));
+                let _ = self.engine.commands.try_send(EngineCommand::SetInputDevice {
+                    id: Some(dev.id.clone()),
+                    name: Some(dev.name.clone()),
+                });
             }
         }
         if self.profile.output_device_id.is_none() {
@@ -623,11 +711,12 @@ impl MagicMicApp {
 
     pub fn select_input_device(&mut self, id: String, name: String) {
         self.profile.input_device_id = Some(id.clone());
-        self.profile.input_device_name = Some(name);
-        let _ = self
-            .engine
-            .commands
-            .try_send(EngineCommand::SetInputDevice(Some(id)));
+        self.profile.input_device_name = Some(name.clone());
+        self.saw_input_disconnect = false;
+        let _ = self.engine.commands.try_send(EngineCommand::SetInputDevice {
+            id: Some(id),
+            name: Some(name),
+        });
         self.open_popover = None;
         self.save_profile();
     }

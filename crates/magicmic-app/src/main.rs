@@ -338,6 +338,7 @@ fn main() {
     let engine: Arc<AudioEngineHandle> = Arc::new(AudioEngine::start(
         profile.chain.clone(),
         profile.input_device_id.clone(),
+        profile.input_device_name.clone(),
         profile.output_device_id.clone(),
         profile.monitor_device_id.clone(),
     ));
@@ -364,15 +365,29 @@ fn main() {
             // Poll tray commands cleanly on the GPUI async executor.
             let tray_entity = app_entity.clone();
             let engine_for_quit = app_engine.clone();
+            let engine_for_status = app_engine.clone();
+            let tray_for_status = app_tray.clone();
             cx.spawn(async move |cx| {
+                let mut last_tray_disconnected = false;
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(80))
                         .await;
+                    let status = engine_for_status.status();
+                    if status.input_reconnecting != last_tray_disconnected {
+                        last_tray_disconnected = status.input_reconnecting;
+                        cx.update(|_cx| {
+                            tray_for_status.set_mic_disconnected(last_tray_disconnected);
+                        });
+                    }
                     while let Ok(cmd) = tray_rx.try_recv() {
                         match cmd {
                             TrayCommand::OpenWindow => {
+                                let status = engine_for_status.status();
                                 cx.update(|cx| {
+                                    tray_entity.update(cx, |app, _cx| {
+                                        app.sync_reconnected_input_device(&status);
+                                    });
                                     if cx.windows().is_empty() {
                                         open_main_window(tray_entity.clone(), cx);
                                     } else {
@@ -389,7 +404,11 @@ fn main() {
                                 });
                             }
                             TrayCommand::Quit => {
+                                let status = engine_for_status.status();
                                 cx.update(|cx| {
+                                    tray_entity.update(cx, |app, _cx| {
+                                        app.sync_reconnected_input_device(&status);
+                                    });
                                     let needs_prompt = tray_entity.read(cx).has_unsaved_changes();
                                     if needs_prompt {
                                         tray_entity.update(cx, |app, cx| {

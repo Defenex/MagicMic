@@ -19,6 +19,7 @@ pub struct MeterSnapshot {
     /// Processing time of the most recent 10 ms frame in microseconds.
     pub frame_time_us: u32,
     pub xruns: u64,
+    pub had_disconnect_since_reset: bool,
 }
 
 impl Default for MeterSnapshot {
@@ -35,6 +36,7 @@ impl Default for MeterSnapshot {
             active_ai_backend: AiBackendId::Bypass,
             frame_time_us: 0,
             xruns: 0,
+            had_disconnect_since_reset: false,
         }
     }
 }
@@ -52,6 +54,7 @@ pub struct SharedMeters {
     active_ai_backend: AtomicU8,
     frame_time_us: AtomicU32,
     xruns: AtomicU64,
+    had_disconnect_since_reset: AtomicBool,
 }
 
 impl Default for SharedMeters {
@@ -75,6 +78,7 @@ impl SharedMeters {
             active_ai_backend: AtomicU8::new(d.active_ai_backend as u8),
             frame_time_us: AtomicU32::new(d.frame_time_us),
             xruns: AtomicU64::new(d.xruns),
+            had_disconnect_since_reset: AtomicBool::new(d.had_disconnect_since_reset),
         }
     }
 
@@ -94,12 +98,33 @@ impl SharedMeters {
         self.frame_time_us.store(s.frame_time_us, Ordering::Relaxed);
     }
 
+    pub fn mark_disconnect(&self) {
+        self.had_disconnect_since_reset
+            .store(true, Ordering::Relaxed);
+    }
+
     pub fn increment_xruns(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn reset_xruns(&self) {
         self.xruns.store(0, Ordering::Relaxed);
+        self.had_disconnect_since_reset
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub fn reset_levels(&self) {
+        let neg_floor = (-90.0_f32).to_bits();
+        let zero = 0.0_f32.to_bits();
+        self.input_peak_db.store(neg_floor, Ordering::Relaxed);
+        self.input_rms_db.store(neg_floor, Ordering::Relaxed);
+        self.output_peak_db.store(neg_floor, Ordering::Relaxed);
+        self.output_rms_db.store(neg_floor, Ordering::Relaxed);
+        self.gate_open.store(false, Ordering::Relaxed);
+        self.gate_attenuation_db.store(zero, Ordering::Relaxed);
+        self.compressor_gr_db.store(zero, Ordering::Relaxed);
+        self.deesser_gr_db.store(zero, Ordering::Relaxed);
+        self.frame_time_us.store(0, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> MeterSnapshot {
@@ -119,6 +144,7 @@ impl SharedMeters {
             ),
             frame_time_us: self.frame_time_us.load(Ordering::Relaxed),
             xruns: self.xruns.load(Ordering::Relaxed),
+            had_disconnect_since_reset: self.had_disconnect_since_reset.load(Ordering::Relaxed),
         }
     }
 }
@@ -142,16 +168,60 @@ mod tests {
             active_ai_backend: AiBackendId::NvidiaMaxine,
             frame_time_us: 820,
             xruns: 2,
+            had_disconnect_since_reset: false,
         };
         m.increment_xruns();
+        m.mark_disconnect();
         m.update(&snap);
         let read = m.snapshot();
         assert_eq!(read.xruns, 1);
+        assert!(read.had_disconnect_since_reset);
         assert_eq!(read.active_ai_backend, AiBackendId::NvidiaMaxine);
         assert!((read.output_peak_db - (-1.1)).abs() < 1e-6);
         assert!(read.gate_open);
 
         m.reset_xruns();
-        assert_eq!(m.snapshot().xruns, 0);
+        let after_reset = m.snapshot();
+        assert_eq!(after_reset.xruns, 0);
+        assert!(!after_reset.had_disconnect_since_reset);
+    }
+
+    #[test]
+    fn shared_meters_reset_levels_clears_live_readings_only() {
+        let m = SharedMeters::new();
+        let snap = MeterSnapshot {
+            input_peak_db: -6.5,
+            input_rms_db: -18.2,
+            output_peak_db: -1.1,
+            output_rms_db: -14.0,
+            gate_open: true,
+            gate_attenuation_db: -12.0,
+            compressor_gr_db: -3.4,
+            deesser_gr_db: -1.2,
+            active_ai_backend: AiBackendId::NvidiaMaxine,
+            frame_time_us: 820,
+            xruns: 0,
+            had_disconnect_since_reset: false,
+        };
+        m.increment_xruns();
+        m.increment_xruns();
+        m.mark_disconnect();
+        m.update(&snap);
+
+        m.reset_levels();
+        let read = m.snapshot();
+        assert!((read.input_peak_db - (-90.0)).abs() < 1e-6);
+        assert!((read.input_rms_db - (-90.0)).abs() < 1e-6);
+        assert!((read.output_peak_db - (-90.0)).abs() < 1e-6);
+        assert!((read.output_rms_db - (-90.0)).abs() < 1e-6);
+        assert!(!read.gate_open);
+        assert!(read.gate_attenuation_db.abs() < 1e-6);
+        assert!(read.compressor_gr_db.abs() < 1e-6);
+        assert!(read.deesser_gr_db.abs() < 1e-6);
+        assert_eq!(read.frame_time_us, 0);
+        // Must preserve AI backend, xrun count, and disconnect flag.
+        assert_eq!(read.active_ai_backend, AiBackendId::NvidiaMaxine);
+        assert_eq!(read.xruns, 2);
+        assert!(read.had_disconnect_since_reset);
     }
 }
