@@ -439,7 +439,11 @@ fn main() {
             let update_rx_check = app_entity.read(cx).update_event_rx.clone();
             let usb_reset_rx_check = app_entity.read(cx).usb_reset_rx.clone();
             cx.spawn(async move |cx| {
+                const DISCONNECT_NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
                 let mut last_tray_disconnected = false;
+                let mut was_input_active = engine_for_status.status().input_active;
+                let mut notified_disconnect = false;
+                let mut last_disconnect_notify: Option<Instant> = None;
                 let startup_check_due = Instant::now() + Duration::from_secs(5);
                 let mut did_startup_check = false;
                 let mut last_periodic_check = Instant::now();
@@ -449,10 +453,69 @@ fn main() {
                         .await;
                     let status = engine_for_status.status();
                     if status.input_reconnecting != last_tray_disconnected {
+                        let prev_reconnecting = last_tray_disconnected;
                         last_tray_disconnected = status.input_reconnecting;
-                        cx.update(|_cx| {
+                        let now = Instant::now();
+                        let should_notify_disconnect = last_tray_disconnected
+                            && !prev_reconnecting
+                            && was_input_active
+                            && last_disconnect_notify
+                                .is_none_or(|t| now.saturating_duration_since(t) >= DISCONNECT_NOTIFY_COOLDOWN);
+                        if should_notify_disconnect {
+                            last_disconnect_notify = Some(now);
+                        }
+                        cx.update(|cx| {
                             tray_for_status.set_mic_disconnected(last_tray_disconnected);
+                            if should_notify_disconnect {
+                                let (enabled, mic_name) = {
+                                    let app = tray_entity.read(cx);
+                                    (
+                                        app.profile.notify_on_disconnect,
+                                        app.profile
+                                            .input_device_name
+                                            .clone()
+                                            .unwrap_or_else(|| "Microphone".to_string()),
+                                    )
+                                };
+                                if enabled {
+                                    notified_disconnect = true;
+                                    tray_for_status.show_notification(
+                                        "Microphone Disconnected",
+                                        &format!(
+                                            "{mic_name} disconnected — waiting to reconnect automatically."
+                                        ),
+                                        tray::NotifyKind::Warning,
+                                        false,
+                                    );
+                                }
+                            }
                         });
+                    }
+                    if status.input_active {
+                        was_input_active = true;
+                        if notified_disconnect {
+                            notified_disconnect = false;
+                            cx.update(|cx| {
+                                let (enabled, mic_name) = {
+                                    let app = tray_entity.read(cx);
+                                    let name = status
+                                        .active_input_name
+                                        .as_deref()
+                                        .or(app.profile.input_device_name.as_deref())
+                                        .unwrap_or("microphone")
+                                        .to_string();
+                                    (app.profile.notify_on_disconnect, name)
+                                };
+                                if enabled {
+                                    tray_for_status.show_notification(
+                                        "Microphone Reconnected",
+                                        &format!("Reconnected to {mic_name}."),
+                                        tray::NotifyKind::Info,
+                                        false,
+                                    );
+                                }
+                            });
+                        }
                     }
                     let now = Instant::now();
                     if !did_startup_check && now >= startup_check_due {

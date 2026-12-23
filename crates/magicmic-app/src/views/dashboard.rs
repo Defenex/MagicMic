@@ -2462,6 +2462,30 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                     div()
                         .text_xs()
                         .text_color(theme::text_primary())
+                        .child("Desktop notifications on mic disconnect"),
+                )
+                .child(
+                    studio_toggle(
+                        "notify-disconnect-toggle",
+                        app.profile.notify_on_disconnect,
+                        theme::accent_cyan(),
+                        cx.listener(|app, _, _, cx| {
+                            app.toggle_notify_on_disconnect();
+                            cx.notify();
+                        }),
+                    )
+                    .text_tooltip("Shows a native Windows notification when an active microphone disconnects or reconnects (respects Focus Assist)."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
                         .child("Check for updates automatically"),
                 )
                 .child(

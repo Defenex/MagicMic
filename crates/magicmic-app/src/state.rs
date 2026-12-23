@@ -646,6 +646,11 @@ impl MagicMicApp {
         self.save_profile_metadata_only();
     }
 
+    pub fn toggle_notify_on_disconnect(&mut self) {
+        self.profile.notify_on_disconnect = !self.profile.notify_on_disconnect;
+        self.save_profile_metadata_only();
+    }
+
     pub fn should_show_update_banner(&self) -> bool {
         match &self.update_state {
             crate::updater::UpdateState::Available(info) => {

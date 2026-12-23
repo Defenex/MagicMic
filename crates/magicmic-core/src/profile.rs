@@ -37,6 +37,7 @@ pub struct UserProfile {
     pub start_with_windows: bool,
     pub auto_check_updates: bool,
     pub dismissed_update_version: Option<String>,
+    pub notify_on_disconnect: bool,
     pub calibration_completed: bool,
     pub onboarding_prompt_seen: bool,
 }
@@ -58,6 +59,7 @@ impl Default for UserProfile {
             start_with_windows: false,
             auto_check_updates: true,
             dismissed_update_version: None,
+            notify_on_disconnect: true,
             calibration_completed: false,
             onboarding_prompt_seen: false,
         }
@@ -145,6 +147,7 @@ mod tests {
         assert!(!loaded.onboarding_prompt_seen);
         assert!(loaded.auto_check_updates);
         assert!(loaded.dismissed_update_version.is_none());
+        assert!(loaded.notify_on_disconnect);
     }
 
     #[test]
