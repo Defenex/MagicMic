@@ -80,6 +80,8 @@ pub enum EngineCommand {
     SetOutputDevice(Option<String>),
     SetMonitorDevice(Option<String>),
     SetLiveMonitor(bool),
+    PauseAudio { reply: Sender<()> },
+    ReconnectAudio,
     SetCaptureMode(CaptureMode),
     TakeCapturedBuffer { reply: Sender<Vec<f32>> },
     SetAuditionBuffer(Option<Arc<Vec<f32>>>),

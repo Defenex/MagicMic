@@ -38,6 +38,7 @@ pub enum PopoverKind {
 pub enum PendingCloseAction {
     HideToTray,
     QuitApp,
+    UpdateAndRestart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +340,17 @@ pub struct MagicMicApp {
     // Background polling task kept alive while window is open
     pub poll_task: Option<Task<()>>,
     pub window_focus_handle: gpui::FocusHandle,
+
+    // Auto-update & single-instance coordination
+    pub single_instance: Arc<crate::SingleInstanceGuard>,
+    pub update_state: crate::updater::UpdateState,
+    pub update_event_tx: crossbeam_channel::Sender<crate::updater::UpdateEvent>,
+    pub update_event_rx: crossbeam_channel::Receiver<crate::updater::UpdateEvent>,
+
+    // Elevated USB device reset state (runs off the UI thread to prevent GPUI re-entrancy crashes)
+    pub usb_reset_in_progress: bool,
+    pub usb_reset_tx: crossbeam_channel::Sender<Result<crate::usb_reset::UsbResetOutcome, String>>,
+    pub usb_reset_rx: crossbeam_channel::Receiver<Result<crate::usb_reset::UsbResetOutcome, String>>,
 }
 
 impl MagicMicApp {
@@ -347,6 +359,7 @@ impl MagicMicApp {
         devices: DeviceDiscoveryReport,
         engine: Arc<AudioEngineHandle>,
         tray: Rc<TrayHandle>,
+        single_instance: Arc<crate::SingleInstanceGuard>,
         cx: &mut Context<Self>,
     ) -> Self {
         let catalog = HardwareCatalog::load_embedded();
@@ -359,6 +372,8 @@ impl MagicMicApp {
         let show_first_launch_modal =
             !profile.onboarding_prompt_seen && !profile.calibration_completed;
         let now = Instant::now();
+        let (update_event_tx, update_event_rx) = crossbeam_channel::unbounded();
+        let (usb_reset_tx, usb_reset_rx) = crossbeam_channel::unbounded();
 
         let mut this = Self {
             screen: AppScreen::Dashboard,
@@ -421,6 +436,15 @@ impl MagicMicApp {
 
             poll_task: None,
             window_focus_handle: cx.focus_handle(),
+
+            single_instance,
+            update_state: crate::updater::UpdateState::Idle,
+            update_event_tx,
+            update_event_rx,
+
+            usb_reset_in_progress: false,
+            usb_reset_tx,
+            usb_reset_rx,
         };
 
         this.auto_select_devices_if_missing();
@@ -443,6 +467,8 @@ impl MagicMicApp {
                 let keep_going = this
                     .update(cx, |app, cx| {
                         app.tick_telemetry();
+                        app.poll_update_events(cx);
+                        app.poll_usb_reset_events();
                         cx.notify();
                     })
                     .is_ok();
@@ -533,6 +559,182 @@ impl MagicMicApp {
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn maybe_auto_check_for_updates(&mut self) {
+        if !self.profile.auto_check_updates
+            || crate::updater::is_dev_version(crate::APP_VERSION)
+            || self.pending_close_action == Some(PendingCloseAction::UpdateAndRestart)
+        {
+            return;
+        }
+        if matches!(
+            self.update_state,
+            crate::updater::UpdateState::Checking | crate::updater::UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.check_for_updates(false);
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if matches!(
+            self.update_state,
+            crate::updater::UpdateState::Checking | crate::updater::UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = crate::updater::UpdateState::Checking;
+        let tx = self.update_event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("magicmic-updater".to_string())
+            .spawn(move || {
+                let result = crate::updater::check_latest_release(crate::APP_VERSION);
+                let _ = tx.send(crate::updater::UpdateEvent::CheckFinished { manual, result });
+            });
+    }
+
+    pub fn request_update_and_restart(&mut self) {
+        if self.has_unsaved_changes() {
+            self.pending_close_action = Some(PendingCloseAction::UpdateAndRestart);
+        } else {
+            self.start_update_download();
+        }
+    }
+
+    pub fn start_update_download(&mut self) {
+        let crate::updater::UpdateState::Available(info) = self.update_state.clone() else {
+            return;
+        };
+        let total = info.asset_size;
+        self.update_state = crate::updater::UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total,
+        };
+        let tx = self.update_event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("magicmic-updater-dl".to_string())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let info_prog = info.clone();
+                let result =
+                    crate::updater::download_and_verify_update(&info, move |downloaded, total| {
+                        let _ = tx_prog.send(crate::updater::UpdateEvent::DownloadProgress {
+                            info: info_prog.clone(),
+                            downloaded,
+                            total,
+                        });
+                    });
+                let _ = tx.send(crate::updater::UpdateEvent::DownloadFinished { info, result });
+            });
+    }
+
+    pub fn dismiss_available_update(&mut self) {
+        let tag = match &self.update_state {
+            crate::updater::UpdateState::Available(info) => Some(info.tag.clone()),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            self.profile.dismissed_update_version = Some(tag);
+            self.save_profile_metadata_only();
+        }
+    }
+
+    pub fn toggle_auto_check_updates(&mut self) {
+        self.profile.auto_check_updates = !self.profile.auto_check_updates;
+        self.save_profile_metadata_only();
+    }
+
+    pub fn should_show_update_banner(&self) -> bool {
+        match &self.update_state {
+            crate::updater::UpdateState::Available(info) => {
+                self.profile.dismissed_update_version.as_deref() != Some(info.tag.as_str())
+            }
+            crate::updater::UpdateState::Downloading { .. }
+            | crate::updater::UpdateState::Error { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn poll_update_events(&mut self, cx: &mut Context<Self>) {
+        while let Ok(evt) = self.update_event_rx.try_recv() {
+            match evt {
+                crate::updater::UpdateEvent::CheckFinished { manual, result } => match result {
+                    Ok(Some(info)) => {
+                        self.tray.set_update_available(Some(&info.tag));
+                        self.update_state = crate::updater::UpdateState::Available(info);
+                    }
+                    Ok(None) => {
+                        self.tray.set_update_available(None);
+                        if manual {
+                            self.update_state = crate::updater::UpdateState::UpToDate;
+                            self.set_toast(format!(
+                                "MagicMic {} is up to date",
+                                crate::APP_VERSION
+                            ));
+                        } else {
+                            self.update_state = crate::updater::UpdateState::Idle;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("Update check failed: {err}");
+                        if manual {
+                            self.update_state = crate::updater::UpdateState::Error {
+                                message: err,
+                                release_url: Some(crate::updater::RELEASES_PAGE_URL.to_string()),
+                            };
+                        } else if !matches!(
+                            self.update_state,
+                            crate::updater::UpdateState::Available(_)
+                                | crate::updater::UpdateState::Downloading { .. }
+                        ) {
+                            self.update_state = crate::updater::UpdateState::Idle;
+                        }
+                    }
+                },
+                crate::updater::UpdateEvent::DownloadProgress {
+                    info,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_state = crate::updater::UpdateState::Downloading {
+                        info,
+                        downloaded,
+                        total,
+                    };
+                }
+                crate::updater::UpdateEvent::DownloadFinished { info, result } => match result {
+                    Ok(staged_path) => {
+                        self.save_profile_metadata_only();
+                        match crate::updater::swap_and_relaunch(&staged_path, || {
+                            self.stop_meter_polling();
+                            let _ = self.engine.commands.try_send(EngineCommand::Shutdown);
+                            std::thread::sleep(Duration::from_millis(120));
+                            self.single_instance.release();
+                        }) {
+                            Ok(()) => {
+                                self.allow_close_without_prompt = true;
+                                cx.quit();
+                                return;
+                            }
+                            Err(err) => {
+                                self.update_state = crate::updater::UpdateState::Error {
+                                    message: err,
+                                    release_url: Some(info.html_url),
+                                };
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.update_state = crate::updater::UpdateState::Error {
+                            message: err,
+                            release_url: Some(info.html_url),
+                        };
+                    }
+                },
+            }
+        }
     }
 
     pub fn active_params(&self) -> &ChainParams {
@@ -676,6 +878,81 @@ impl MagicMicApp {
             self.devices.inputs.len(),
             self.devices.outputs.len()
         ));
+    }
+
+    pub fn reconnect_audio(&mut self) {
+        self.refresh_devices_silently();
+        self.saw_input_disconnect = false;
+        let _ = self.engine.commands.try_send(EngineCommand::ReconnectAudio);
+        tracing::info!("Manual audio stream reconnect requested");
+        self.set_toast("Reconnecting audio streams...");
+    }
+
+    pub fn reset_mic_usb_device(&mut self) {
+        if self.usb_reset_in_progress {
+            return;
+        }
+        self.open_popover = None;
+        let Some(endpoint_id) = self
+            .engine_status
+            .active_input_id
+            .clone()
+            .or_else(|| self.profile.input_device_id.clone())
+        else {
+            self.set_toast("No microphone selected to reset.");
+            return;
+        };
+
+        self.usb_reset_in_progress = true;
+        self.saw_input_disconnect = false;
+        self.set_toast("Waiting for admin approval to reset mic USB device...");
+        let (pause_tx, pause_rx) = crossbeam_channel::bounded::<()>(1);
+        let _ = self
+            .engine
+            .commands
+            .try_send(EngineCommand::PauseAudio { reply: pause_tx });
+
+        let tx = self.usb_reset_tx.clone();
+        let engine_cmds = self.engine.commands.clone();
+        let _ = std::thread::Builder::new()
+            .name("magicmic-usb-reset".to_string())
+            .spawn(move || {
+                // Wait until capture, output, and monitor workers have closed all WASAPI handles
+                // (prevents self-inflicted pnputil exit 3010 on composite USB audio interfaces).
+                let _ = pause_rx.recv_timeout(Duration::from_secs(3));
+                let result = crate::usb_reset::restart_mic_usb_device_elevated(&endpoint_id);
+                if matches!(result, Ok(crate::usb_reset::UsbResetOutcome::Restarted { .. })) {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                let _ = engine_cmds.try_send(EngineCommand::ReconnectAudio);
+                let _ = tx.send(result);
+            });
+    }
+
+    pub fn poll_usb_reset_events(&mut self) {
+        while let Ok(result) = self.usb_reset_rx.try_recv() {
+            self.usb_reset_in_progress = false;
+            self.refresh_devices_silently();
+            match result {
+                Ok(crate::usb_reset::UsbResetOutcome::Restarted { instance_id }) => {
+                    tracing::info!("Mic USB device restarted: {instance_id}");
+                    self.set_toast("Mic USB device restarted — reconnecting audio...");
+                }
+                Ok(crate::usb_reset::UsbResetOutcome::RebootRequired { instance_id }) => {
+                    tracing::warn!("pnputil returned 3010 (in use / reboot required) for {instance_id}");
+                    self.set_toast(
+                        "Mic USB device is held open by another app (exit 3010) — close apps using the mic and retry.",
+                    );
+                }
+                Ok(crate::usb_reset::UsbResetOutcome::Cancelled) => {
+                    self.set_toast("USB device reset cancelled.");
+                }
+                Err(err) => {
+                    tracing::warn!("USB device reset failed: {err}");
+                    self.set_toast(format!("USB reset failed: {err}"));
+                }
+            }
+        }
     }
 
     fn auto_select_devices_if_missing(&mut self) {
@@ -1404,18 +1681,79 @@ impl MagicMicApp {
     }
 
     pub fn open_url(url: &str) {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            tracing::warn!("Refusing to open unsafe URL: {trimmed}");
+            return;
+        }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let url_owned = trimmed.to_string();
+            let _ = std::thread::Builder::new()
+                .name("magicmic-open-url".to_string())
+                .spawn(move || {
+                    use core::ffi::c_void;
+                    #[link(name = "ole32")]
+                    extern "system" {
+                        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+                        fn CoUninitialize();
+                    }
+                    #[link(name = "shell32")]
+                    extern "system" {
+                        fn ShellExecuteW(
+                            hwnd: *mut c_void,
+                            lp_operation: *const u16,
+                            lp_file: *const u16,
+                            lp_parameters: *const u16,
+                            lp_directory: *const u16,
+                            n_show_cmd: i32,
+                        ) -> isize;
+                    }
+                    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+                    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+                    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+                    const SW_SHOWNORMAL: i32 = 1;
+
+                    let hr = unsafe {
+                        CoInitializeEx(
+                            std::ptr::null_mut(),
+                            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                        )
+                    };
+                    let should_uninit = hr >= 0 && hr != RPC_E_CHANGED_MODE;
+
+                    let op: Vec<u16> = "open\0".encode_utf16().collect();
+                    let target: Vec<u16> = url_owned
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let code = unsafe {
+                        ShellExecuteW(
+                            std::ptr::null_mut(),
+                            op.as_ptr(),
+                            target.as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                    if code <= 32 {
+                        tracing::warn!(
+                            "ShellExecuteW failed opening {url_owned} (code {code})"
+                        );
+                    }
+                    if should_uninit {
+                        unsafe { CoUninitialize() };
+                    }
+                });
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = url;
+            let _ = trimmed;
         }
     }
 }

@@ -35,6 +35,8 @@ pub struct UserProfile {
     pub calibrated_chain: Option<ChainParams>,
     pub ai_preference: AiBackendPreference,
     pub start_with_windows: bool,
+    pub auto_check_updates: bool,
+    pub dismissed_update_version: Option<String>,
     pub calibration_completed: bool,
     pub onboarding_prompt_seen: bool,
 }
@@ -54,6 +56,8 @@ impl Default for UserProfile {
             calibrated_chain: None,
             ai_preference: AiBackendPreference::Auto,
             start_with_windows: false,
+            auto_check_updates: true,
+            dismissed_update_version: None,
             calibration_completed: false,
             onboarding_prompt_seen: false,
         }
@@ -139,6 +143,8 @@ mod tests {
         let loaded: UserProfile = toml::from_str(minimal).expect("parse should succeed");
         assert!(loaded.calibrated_chain.is_none());
         assert!(!loaded.onboarding_prompt_seen);
+        assert!(loaded.auto_check_updates);
+        assert!(loaded.dismissed_update_version.is_none());
     }
 
     #[test]

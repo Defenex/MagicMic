@@ -18,8 +18,8 @@ use wasapi::{
     DeviceEnumerator, DeviceEventCallbacks, DeviceState, Direction, Role, SampleType, StreamMode,
 };
 
-/// Shared-mode WASAPI capture buffer duration (20 ms in 100 ns units).
-const CAPTURE_BUFFER_HNS: i64 = 200_000;
+/// Shared-mode WASAPI capture buffer duration (50 ms in 100 ns units).
+const CAPTURE_BUFFER_HNS: i64 = 500_000;
 /// Ring buffer capacity between capture/DSP/render threads (~500 ms at 48 kHz).
 const AUDIO_RING_CAPACITY: usize = (SAMPLE_RATE as usize) / 2;
 /// Timeout waiting on WASAPI capture events so stop/rebind stays responsive.
@@ -36,6 +36,8 @@ const RECONNECT_MAX_BACKOFF: Duration = Duration::from_millis(2000);
 const USB_SETTLE_DELAY: Duration = Duration::from_millis(200);
 /// Number of consecutive event wait timeouts before checking endpoint state for silent stalls.
 const STALL_CHECK_TIMEOUTS: u32 = 20;
+/// Number of consecutive event wait timeouts (~3s) before reopening a silently stalled capture stream.
+const SILENT_FREEZE_TIMEOUTS: u32 = 60;
 
 pub(crate) fn next_reconnect_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(RECONNECT_MAX_BACKOFF)
@@ -550,6 +552,7 @@ fn run_wasapi_capture_loop(
             let mut mono_buf = Vec::with_capacity(buffer_frames as usize * 2);
             let mut resampled_buf = Vec::with_capacity(FRAME_SIZE * 4);
             let mut consecutive_timeouts: u32 = 0;
+            let mut last_discontinuity_log: Option<Instant> = None;
             let mut disconnect_reason: Option<String> = None;
 
             while !stop.load(Ordering::Acquire) {
@@ -566,13 +569,20 @@ fn run_wasapi_capture_loop(
                         break;
                     }
                     consecutive_timeouts += 1;
-                    if consecutive_timeouts >= STALL_CHECK_TIMEOUTS {
-                        consecutive_timeouts = 0;
-                        if !matches!(device.get_state(), Ok(DeviceState::Active)) {
-                            disconnect_reason =
-                                Some("Microphone disconnected — waiting to reconnect".to_string());
-                            break;
-                        }
+                    if consecutive_timeouts.is_multiple_of(STALL_CHECK_TIMEOUTS)
+                        && !matches!(device.get_state(), Ok(DeviceState::Active))
+                    {
+                        disconnect_reason =
+                            Some("Microphone disconnected — waiting to reconnect".to_string());
+                        break;
+                    }
+                    if consecutive_timeouts >= SILENT_FREEZE_TIMEOUTS {
+                        warn!(
+                            "WASAPI capture stream stalled silently for ~3s ({resolved_name}) — reopening"
+                        );
+                        disconnect_reason =
+                            Some("Microphone stream stalled — reconnecting".to_string());
+                        break;
                     }
                     continue;
                 }
@@ -620,6 +630,19 @@ fn run_wasapi_capture_loop(
                         };
                     if frames_read == 0 {
                         break;
+                    }
+                    if info.flags.data_discontinuity {
+                        let now = Instant::now();
+                        let should_log = match last_discontinuity_log {
+                            None => true,
+                            Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(2),
+                        };
+                        if should_log {
+                            last_discontinuity_log = Some(now);
+                            warn!(
+                                "WASAPI capture data discontinuity ({resolved_name}, frames={frames_read})"
+                            );
+                        }
                     }
 
                     let bytes_read = frames_read as usize * block_align;
@@ -699,6 +722,10 @@ struct EngineContext {
     capture_worker: Option<WorkerHandle>,
     output_route: OutputRoute,
     monitor_route: OutputRoute,
+    current_input_id: Option<String>,
+    current_input_name: Option<String>,
+    current_output_id: Option<String>,
+    current_monitor_id: Option<String>,
     use_wasapi: bool,
 }
 
@@ -762,6 +789,7 @@ fn run_engine_worker(mut ctx: EngineContext) {
                 &mut audition_playing,
                 &mut audition_tap,
                 &mut next_audition_tick,
+                &mut last_input_active,
             ) {
                 running = false;
                 break;
@@ -852,6 +880,7 @@ fn run_engine_worker(mut ctx: EngineContext) {
                         &mut audition_playing,
                         &mut audition_tap,
                         &mut next_audition_tick,
+                        &mut last_input_active,
                     ) {
                         break;
                     }
@@ -883,6 +912,7 @@ fn run_engine_worker(mut ctx: EngineContext) {
                             &mut audition_playing,
                             &mut audition_tap,
                             &mut next_audition_tick,
+                            &mut last_input_active,
                         ) {
                             break;
                         }
@@ -921,9 +951,13 @@ fn handle_single_cmd(
     audition_playing: &mut bool,
     audition_tap: &mut AuditionTap,
     next_audition_tick: &mut Instant,
+    last_input_active: &mut bool,
 ) -> bool {
     match cmd {
         EngineCommand::SetInputDevice { id, name } => {
+            ctx.current_input_id = id.clone();
+            ctx.current_input_name = name.clone();
+            *last_input_active = false;
             if ctx.use_wasapi {
                 ctx.output_route.set_expect_audio(false);
             }
@@ -944,6 +978,7 @@ fn handle_single_cmd(
             }
         }
         EngineCommand::SetOutputDevice(id) => {
+            ctx.current_output_id = id.clone();
             ctx.output_route.stop();
             if ctx.use_wasapi {
                 let active = Arc::clone(&ctx.reporter.output_active);
@@ -960,6 +995,7 @@ fn handle_single_cmd(
             }
         }
         EngineCommand::SetMonitorDevice(id) => {
+            ctx.current_monitor_id = id.clone();
             ctx.monitor_route.stop();
             if ctx.use_wasapi {
                 let active = Arc::clone(&ctx.reporter.monitor_active);
@@ -972,6 +1008,65 @@ fn handle_single_cmd(
                     Arc::clone(&ctx.meters),
                     ctx.reporter.clone(),
                 );
+            }
+        }
+        EngineCommand::PauseAudio { reply } => {
+            if ctx.use_wasapi {
+                info!("Pausing all audio capture/render streams");
+                *last_input_active = false;
+                ctx.output_route.set_expect_audio(false);
+                if let Some(mut w) = ctx.capture_worker.take() {
+                    w.stop_and_join();
+                }
+                ctx.output_route.stop();
+                ctx.monitor_route.stop();
+                ctx.meters.reset_levels();
+            }
+            let _ = reply.send(());
+        }
+        EngineCommand::ReconnectAudio => {
+            if ctx.use_wasapi {
+                info!("Reconnecting audio capture and output streams");
+                *last_input_active = false;
+                ctx.output_route.set_expect_audio(false);
+                if let Some(mut w) = ctx.capture_worker.take() {
+                    w.stop_and_join();
+                }
+                ctx.output_route.stop();
+                ctx.monitor_route.stop();
+
+                let out_active = Arc::clone(&ctx.reporter.output_active);
+                ctx.output_route = spawn_render_route(
+                    "magicmic-output",
+                    ctx.current_output_id.clone(),
+                    false,
+                    false,
+                    out_active,
+                    Arc::clone(&ctx.meters),
+                    ctx.reporter.clone(),
+                );
+
+                let mon_active = Arc::clone(&ctx.reporter.monitor_active);
+                ctx.monitor_route = spawn_render_route(
+                    "magicmic-monitor",
+                    ctx.current_monitor_id.clone(),
+                    true,
+                    *live_monitor || *audition_playing,
+                    mon_active,
+                    Arc::clone(&ctx.meters),
+                    ctx.reporter.clone(),
+                );
+
+                let (prod, cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
+                ctx.capture_rx = cons;
+                ctx.capture_worker = Some(spawn_capture_worker(
+                    ctx.current_input_id.clone(),
+                    ctx.current_input_name.clone(),
+                    prod,
+                    ctx.capture_wake_tx.clone(),
+                    Arc::clone(&ctx.meters),
+                    ctx.reporter.clone(),
+                ));
             }
         }
         EngineCommand::SetLiveMonitor(enabled) => {
@@ -1049,8 +1144,8 @@ pub(crate) fn start_engine(
     let (cap_prod, cap_cons) = rtrb::RingBuffer::new(AUDIO_RING_CAPACITY);
     let (capture_wake_tx, capture_wake_rx) = crossbeam_channel::bounded::<()>(1);
     let capture_worker = Some(spawn_capture_worker(
-        input_device_id,
-        input_device_name,
+        input_device_id.clone(),
+        input_device_name.clone(),
         cap_prod,
         capture_wake_tx.clone(),
         Arc::clone(&meters),
@@ -1059,7 +1154,7 @@ pub(crate) fn start_engine(
 
     let output_route = spawn_render_route(
         "magicmic-output",
-        output_device_id,
+        output_device_id.clone(),
         false,
         false,
         Arc::clone(&reporter.output_active),
@@ -1069,7 +1164,7 @@ pub(crate) fn start_engine(
 
     let monitor_route = spawn_render_route(
         "magicmic-monitor",
-        monitor_device_id,
+        monitor_device_id.clone(),
         true,
         false,
         Arc::clone(&reporter.monitor_active),
@@ -1088,6 +1183,10 @@ pub(crate) fn start_engine(
         capture_worker,
         output_route,
         monitor_route,
+        current_input_id: input_device_id,
+        current_input_name: input_device_name,
+        current_output_id: output_device_id,
+        current_monitor_id: monitor_device_id,
         use_wasapi: true,
     };
 
@@ -1152,6 +1251,10 @@ pub(crate) fn start_headless_for_test(
             worker: None,
             last_overflow_log: None,
         },
+        current_input_id: None,
+        current_input_name: None,
+        current_output_id: None,
+        current_monitor_id: None,
         use_wasapi: false,
     };
 

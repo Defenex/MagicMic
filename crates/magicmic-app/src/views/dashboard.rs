@@ -84,6 +84,9 @@ pub fn render_dashboard(app: &mut MagicMicApp, cx: &mut Context<MagicMicApp>) ->
                 .when(show_mic_disconnected_banner, |d| {
                     d.child(render_mic_disconnected_banner(&disconnected_mic_name, cx))
                 })
+                .when(app.should_show_update_banner(), |d| {
+                    d.child(render_update_banner(app, cx))
+                })
                 .child(render_meter_strip(app, cx))
                 .child(render_save_revert_bar(app, cx))
                 .when(bypassed, |d| {
@@ -423,6 +426,14 @@ pub fn render_unsaved_changes_modal(
             "Save your current tweaks and exit MagicMic.",
             "Undo unsaved tweaks back to your last saved setup and exit MagicMic.",
         ),
+        PendingCloseAction::UpdateAndRestart => (
+            "Save changes before updating?",
+            "You have unsaved effect tweaks from the main screen. Updating will restart MagicMic into the new version.",
+            "Save & Update",
+            "Discard & Update",
+            "Save your current tweaks, download the verified update, and restart MagicMic.",
+            "Revert unsaved tweaks to your last saved setup, download the verified update, and restart MagicMic.",
+        ),
     };
 
     div()
@@ -513,19 +524,24 @@ pub fn render_unsaved_changes_modal(
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.revert_unsaved_changes();
                                     app.pending_close_action = None;
-                                    app.allow_close_without_prompt = true;
                                     match action {
                                         PendingCloseAction::HideToTray => {
+                                            app.allow_close_without_prompt = true;
                                             app.stop_meter_polling();
                                             window.remove_window();
                                         }
                                         PendingCloseAction::QuitApp => {
+                                            app.allow_close_without_prompt = true;
                                             app.stop_meter_polling();
                                             let _ = app
                                                 .engine
                                                 .commands
                                                 .try_send(magicmic_audio::EngineCommand::Shutdown);
                                             cx.quit();
+                                        }
+                                        PendingCloseAction::UpdateAndRestart => {
+                                            app.start_update_download();
+                                            cx.notify();
                                         }
                                     }
                                 }))
@@ -546,19 +562,24 @@ pub fn render_unsaved_changes_modal(
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.save_dashboard_changes();
                                     app.pending_close_action = None;
-                                    app.allow_close_without_prompt = true;
                                     match action {
                                         PendingCloseAction::HideToTray => {
+                                            app.allow_close_without_prompt = true;
                                             app.stop_meter_polling();
                                             window.remove_window();
                                         }
                                         PendingCloseAction::QuitApp => {
+                                            app.allow_close_without_prompt = true;
                                             app.stop_meter_polling();
                                             let _ = app
                                                 .engine
                                                 .commands
                                                 .try_send(magicmic_audio::EngineCommand::Shutdown);
                                             cx.quit();
+                                        }
+                                        PendingCloseAction::UpdateAndRestart => {
+                                            app.start_update_download();
+                                            cx.notify();
                                         }
                                     }
                                 }))
@@ -1067,6 +1088,221 @@ fn render_vb_cable_banner(cx: &mut Context<MagicMicApp>) -> impl IntoElement {
                         .child("Re-scan"),
                 ),
         )
+}
+
+fn render_update_banner(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    use crate::updater::UpdateState;
+
+    match &app.update_state {
+        UpdateState::Available(info) => {
+            let tag = info.tag.clone();
+            let notes_url = info.html_url.clone();
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::accent_cyan_soft())
+                .border_1()
+                .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 110))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge("Update", theme::accent_cyan(), theme::elevated_bg()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(format!("MagicMic {tag} is available.")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("update-install-btn")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(theme::accent_cyan())
+                                .text_color(theme::base_bg())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .cursor_pointer()
+                                .text_tooltip("Downloads the release, verifies its SHA-256 checksum, replaces the executable, and restarts MagicMic.")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.request_update_and_restart();
+                                    cx.notify();
+                                }))
+                                .child("Update & Restart"),
+                        )
+                        .child(
+                            div()
+                                .id("update-notes-btn")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(theme::card_bg())
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::elevated_hover()))
+                                .text_tooltip("Opens the GitHub release page to review what changed in this version.")
+                                .on_click(move |_, _, _| {
+                                    MagicMicApp::open_url(&notes_url);
+                                })
+                                .child("Release Notes"),
+                        )
+                        .child(
+                            div()
+                                .id("update-dismiss-btn")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme::text_primary()))
+                                .text_tooltip("Hides this banner for this version. You can still update anytime from Settings.")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.dismiss_available_update();
+                                    cx.notify();
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+                .into_any_element()
+        }
+        UpdateState::Downloading {
+            info,
+            downloaded,
+            total,
+        } => {
+            let progress_text = match total {
+                Some(t) if *t > 0 => {
+                    let pct = ((*downloaded as f64 / *t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!(
+                        "Downloading MagicMic {}... {:.0}% ({:.1} / {:.1} MB)",
+                        info.tag,
+                        pct,
+                        *downloaded as f64 / 1_048_576.0,
+                        *t as f64 / 1_048_576.0
+                    )
+                }
+                _ => format!(
+                    "Downloading MagicMic {}... {:.1} MB",
+                    info.tag,
+                    *downloaded as f64 / 1_048_576.0
+                ),
+            };
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::accent_cyan_soft())
+                .border_1()
+                .border_color(theme::with_alpha(theme::ACCENT_CYAN_HEX, 110))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::accent_cyan())
+                        .child(progress_text),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Audio continues normally until restart."),
+                )
+                .into_any_element()
+        }
+        UpdateState::Error {
+            message,
+            release_url,
+        } => {
+            let url = release_url.clone();
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::amber_soft())
+                .border_1()
+                .border_color(theme::with_alpha(theme::AMBER_HEX, 100))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::amber())
+                        .child(format!("Update failed: {message}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .when_some(url, |d, u| {
+                            d.child(
+                                div()
+                                    .id("update-error-open-btn")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::amber())
+                                    .text_color(theme::base_bg())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .text_tooltip("Opens the GitHub release page so you can download the update manually.")
+                                    .on_click(move |_, _, _| {
+                                        MagicMicApp::open_url(&u);
+                                    })
+                                    .child("Open Release Page"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("update-error-dismiss-btn")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.update_state = UpdateState::Idle;
+                                    cx.notify();
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+                .into_any_element()
+        }
+        _ => div().into_any_element(),
+    }
 }
 
 fn render_meter_strip(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> impl IntoElement {
@@ -2219,6 +2455,31 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
         )
         .child(
             div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child("Check for updates automatically"),
+                )
+                .child(
+                    studio_toggle(
+                        "autoupdate-toggle",
+                        app.profile.auto_check_updates,
+                        theme::accent_cyan(),
+                        cx.listener(|app, _, _, cx| {
+                            app.toggle_auto_check_updates();
+                            cx.notify();
+                        }),
+                    )
+                    .text_tooltip("Checks GitHub for newer stable releases shortly after startup and once a day (skipped on -dev builds)."),
+                ),
+        )
+        .child(render_settings_update_row(app, cx))
+        .child(
+            div()
                 .id("settings-rescan-btn")
                 .px(px(10.0))
                 .py(px(6.0))
@@ -2239,4 +2500,237 @@ fn render_settings_popover(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> 
                 }))
                 .child("Re-scan Audio Devices"),
         )
+        .child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("settings-reconnect-audio-btn")
+                        .flex_1()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .hover(|s| s.bg(theme::elevated_hover()))
+                        .text_tooltip("Restarts MagicMic's audio capture and output streams without admin privileges.")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reconnect_audio();
+                            cx.notify();
+                        }))
+                        .child("Reconnect Audio"),
+                )
+                .child(
+                    div()
+                        .id("settings-reset-usb-btn")
+                        .flex_1()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::elevated_bg())
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::AMBER_HEX, 100))
+                        .text_xs()
+                        .text_color(theme::amber())
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .hover(|s| s.bg(theme::elevated_hover()))
+                        .text_tooltip("Restarts your microphone's Windows USB device via pnputil (prompts for admin approval), like unplugging and replugging it.")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reset_mic_usb_device();
+                            cx.notify();
+                        }))
+                        .child("Reset Mic USB (Admin)"),
+                ),
+        )
+}
+
+fn render_settings_update_row(app: &MagicMicApp, cx: &mut Context<MagicMicApp>) -> AnyElement {
+    use crate::updater::UpdateState;
+
+    match &app.update_state {
+        UpdateState::Available(info) => {
+            let tag = info.tag.clone();
+            let notes_url = info.html_url.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("settings-update-install-btn")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(theme::CONTROL_RADIUS)
+                        .bg(theme::accent_cyan())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::base_bg())
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_tooltip("Downloads the release, verifies its SHA-256 checksum, replaces the executable, and restarts MagicMic.")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.open_popover = None;
+                            app.request_update_and_restart();
+                            cx.notify();
+                        }))
+                        .child(format!("Update & Restart ({tag})")),
+                )
+                .child(
+                    div()
+                        .id("settings-update-notes-btn")
+                        .text_xs()
+                        .text_color(theme::accent_cyan())
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_tooltip("Opens the GitHub release page to review release notes.")
+                        .on_click(move |_, _, _| {
+                            MagicMicApp::open_url(&notes_url);
+                        })
+                        .child("View Release Notes →"),
+                )
+                .into_any_element()
+        }
+        UpdateState::Downloading {
+            info,
+            downloaded,
+            total,
+        } => {
+            let text = match total {
+                Some(t) if *t > 0 => {
+                    let pct = ((*downloaded as f64 / *t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading {}... {:.0}%", info.tag, pct)
+                }
+                _ => format!(
+                    "Downloading {}... {:.1} MB",
+                    info.tag,
+                    *downloaded as f64 / 1_048_576.0
+                ),
+            };
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(theme::CONTROL_RADIUS)
+                .bg(theme::accent_cyan_soft())
+                .text_xs()
+                .text_color(theme::accent_cyan())
+                .flex()
+                .justify_center()
+                .child(text)
+                .into_any_element()
+        }
+        UpdateState::Checking => div()
+            .id("settings-check-updates-btn")
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(theme::CONTROL_RADIUS)
+            .bg(theme::elevated_bg())
+            .border_1()
+            .border_color(theme::border_color())
+            .text_xs()
+            .text_color(theme::text_muted())
+            .flex()
+            .justify_center()
+            .child("Checking for Updates...")
+            .into_any_element(),
+        UpdateState::UpToDate => div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("settings-check-updates-btn")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(theme::elevated_bg())
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .text_xs()
+                    .text_color(theme::text_primary())
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::elevated_hover()))
+                    .text_tooltip("Checks GitHub Releases for a newer stable version of MagicMic.")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.check_for_updates(true);
+                        cx.notify();
+                    }))
+                    .child("Check for Updates"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::green())
+                    .flex()
+                    .justify_center()
+                    .child("Up to date"),
+            )
+            .into_any_element(),
+        UpdateState::Error { message, .. } => div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("settings-check-updates-btn")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(theme::CONTROL_RADIUS)
+                    .bg(theme::elevated_bg())
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .text_xs()
+                    .text_color(theme::text_primary())
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .hover(|s| s.bg(theme::elevated_hover()))
+                    .text_tooltip("Retries checking GitHub Releases for a newer stable version of MagicMic.")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.check_for_updates(true);
+                        cx.notify();
+                    }))
+                    .child("Check for Updates"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::amber())
+                    .child(message.clone()),
+            )
+            .into_any_element(),
+        UpdateState::Idle => div()
+            .id("settings-check-updates-btn")
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(theme::CONTROL_RADIUS)
+            .bg(theme::elevated_bg())
+            .border_1()
+            .border_color(theme::border_color())
+            .text_xs()
+            .text_color(theme::text_primary())
+            .cursor_pointer()
+            .flex()
+            .justify_center()
+            .hover(|s| s.bg(theme::elevated_hover()))
+            .text_tooltip("Checks GitHub Releases for a newer stable version of MagicMic.")
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.check_for_updates(true);
+                cx.notify();
+            }))
+            .child("Check for Updates")
+            .into_any_element(),
+    }
 }

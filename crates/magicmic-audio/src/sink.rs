@@ -309,6 +309,12 @@ pub(crate) fn run_wasapi_render_loop(
 
     let mut had_audio = false;
     let mut last_xrun_log: Option<Instant> = None;
+    let mut rate_window_start = Instant::now();
+    let mut rate_in_samples: u64 = 0;
+    let mut rate_out_samples: u64 = 0;
+    let mut rate_window_primed = false;
+    let mut last_in_hz: u32 = SAMPLE_RATE;
+    let mut last_out_hz: u32 = device_rate;
 
     let mut maybe_log_xrun = |msg: &dyn Fn() -> String| {
         let now = Instant::now();
@@ -354,6 +360,10 @@ pub(crate) fn run_wasapi_render_loop(
             resampled_staging.clear();
             drift.reset();
             resampler.reset();
+            rate_window_start = Instant::now();
+            rate_in_samples = 0;
+            rate_out_samples = 0;
+            rate_window_primed = false;
             frame_mono.clear();
             frame_mono.resize(avail, 0.0);
         } else {
@@ -363,6 +373,9 @@ pub(crate) fn run_wasapi_render_loop(
 
             if !had_audio {
                 if consumer.slots() < target_before_drain_48k {
+                    if rate_window_primed {
+                        rate_out_samples += avail as u64;
+                    }
                     frame_mono.clear();
                     frame_mono.resize(avail, 0.0);
                 } else {
@@ -386,6 +399,12 @@ pub(crate) fn run_wasapi_render_loop(
                         }
                     }
                     had_audio = true;
+                    if !rate_window_primed {
+                        rate_window_start = Instant::now();
+                        rate_in_samples = 0;
+                        rate_out_samples = 0;
+                        rate_window_primed = true;
+                    }
                     drift.seed_buffer_estimate(consumer.slots() as f64);
                 }
             }
@@ -433,6 +452,7 @@ pub(crate) fn run_wasapi_render_loop(
                     if popped.is_empty() {
                         break;
                     }
+                    rate_in_samples += popped.len() as u64;
                     drift_tmp.clear();
                     drift.process_append(popped, &mut drift_tmp);
                     if !drift_tmp.is_empty() {
@@ -446,6 +466,17 @@ pub(crate) fn run_wasapi_render_loop(
                     }
                 }
 
+                rate_out_samples += avail as u64;
+                let elapsed = rate_window_start.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    let secs = elapsed.as_secs_f64();
+                    last_in_hz = (rate_in_samples as f64 / secs).round() as u32;
+                    last_out_hz = (rate_out_samples as f64 / secs).round() as u32;
+                    rate_window_start = Instant::now();
+                    rate_in_samples = 0;
+                    rate_out_samples = 0;
+                }
+
                 frame_mono.clear();
                 let take = resampled_staging.len().min(avail);
                 if take > 0 {
@@ -457,15 +488,24 @@ pub(crate) fn run_wasapi_render_loop(
                     }
                     maybe_log_xrun(&|| {
                         format!(
-                            "WASAPI render underrun ({} Hz, avail={}, take={}, rtrb={}, ratio={:.6})",
+                            "WASAPI render underrun ({} Hz, avail={}, take={}, rtrb={}, ratio={:.6}, in_hz={}, out_hz={})",
                             device_rate,
                             avail,
                             take,
                             consumer.slots(),
-                            drift.ratio()
+                            drift.ratio(),
+                            last_in_hz,
+                            last_out_hz
                         )
                     });
                     frame_mono.resize(avail, 0.0);
+                    // Re-prime immediately so we restore the full 30 ms cushion instead of
+                    // staying trapped in a 0–3 ms underrun cycle. Keep the 1s rate measurement
+                    // window running so logs report real measured in_hz/out_hz even during bursts.
+                    had_audio = false;
+                    resampled_staging.clear();
+                    drift.reset();
+                    resampler.reset();
                 }
 
                 // Keep staging bounded if clock drift causes slow buildup (~200 ms guard).

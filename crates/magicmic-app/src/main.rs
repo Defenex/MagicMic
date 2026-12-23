@@ -6,6 +6,8 @@ mod icon;
 mod state;
 mod theme;
 mod tray;
+mod updater;
+mod usb_reset;
 mod views;
 
 use gpui::{
@@ -19,14 +21,16 @@ use magicmic_core::UserProfile;
 use state::{AppScreen, AuditionChoice, MagicMicApp, PendingCloseAction, WizardStep};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 use tray::{TrayCommand, TrayHandle};
 
 pub const APP_VERSION: &str = env!("MAGICMIC_DISPLAY_VERSION");
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-struct SingleInstanceGuard {
+pub struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]
-    handle: *mut core::ffi::c_void,
+    handle: AtomicPtr<core::ffi::c_void>,
 }
 
 impl SingleInstanceGuard {
@@ -48,7 +52,9 @@ impl SingleInstanceGuard {
         let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
         if handle.is_null() {
             // Fail open rather than blocking launch on an unexpected OS error.
-            return Some(Self { handle });
+            return Some(Self {
+                handle: AtomicPtr::new(std::ptr::null_mut()),
+            });
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             #[link(name = "kernel32")]
@@ -60,27 +66,36 @@ impl SingleInstanceGuard {
             }
             return None;
         }
-        Some(Self { handle })
+        Some(Self {
+            handle: AtomicPtr::new(handle),
+        })
     }
 
     #[cfg(not(target_os = "windows"))]
     fn acquire() -> Option<Self> {
         Some(Self {})
     }
+
+    pub fn release(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let h = self.handle.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !h.is_null() {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+                }
+                unsafe {
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "windows")]
-        if !self.handle.is_null() {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
-            }
-            unsafe {
-                CloseHandle(self.handle);
-            }
-        }
+        self.release();
     }
 }
 
@@ -297,6 +312,56 @@ fn open_main_window(app_entity: Entity<MagicMicApp>, cx: &mut App) {
     .detach();
 }
 
+struct TeeWriter {
+    file: std::fs::File,
+}
+
+impl std::io::Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.file.write_all(buf);
+        let _ = self.file.flush();
+        let _ = std::io::stdout().write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.file.flush();
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+}
+
+fn init_logging() -> Option<std::path::PathBuf> {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    if updater::is_dev_version(APP_VERSION) || std::env::var_os("MAGICMIC_LOG_FILE").is_some() {
+        let dir = UserProfile::default_path()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("magicmic-dev.log");
+        let prev_path = dir.join("magicmic-dev.prev.log");
+        if log_path.exists() {
+            let _ = std::fs::rename(&log_path, &prev_path);
+        }
+        if let Ok(file) = std::fs::File::create(&log_path) {
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(TeeWriter { file }))
+                .init();
+            return Some(log_path);
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .init();
+    None
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         #[cfg(target_os = "windows")]
@@ -314,21 +379,18 @@ fn main() {
         return;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    tracing::info!("Starting MagicMic {APP_VERSION}");
-
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
-    let Some(_guard) = SingleInstanceGuard::acquire() else {
-        tracing::info!("MagicMic is already running; exiting duplicate instance.");
+    let Some(guard) = SingleInstanceGuard::acquire() else {
         return;
     };
+    let log_path = init_logging();
+    tracing::info!("Starting MagicMic {APP_VERSION}");
+    if let Some(p) = &log_path {
+        tracing::info!("Dev log file: {}", p.display());
+    }
+    updater::cleanup_old_binary();
+    let single_instance = Arc::new(guard);
 
     let profile = UserProfile::load().unwrap_or_else(|err| {
         tracing::warn!("Could not load profile.toml, using defaults: {err}");
@@ -355,20 +417,32 @@ fn main() {
             theme::apply_studio_theme(cx);
 
             let app_entity = cx.new(|cx| {
-                MagicMicApp::new(profile, devices, app_engine.clone(), app_tray.clone(), cx)
+                MagicMicApp::new(
+                    profile,
+                    devices,
+                    app_engine.clone(),
+                    app_tray.clone(),
+                    single_instance.clone(),
+                    cx,
+                )
             });
 
             if !start_minimized || !app_tray.is_active() {
                 open_main_window(app_entity.clone(), cx);
             }
 
-            // Poll tray commands cleanly on the GPUI async executor.
+            // Poll tray commands & background update checks cleanly on the GPUI async executor.
             let tray_entity = app_entity.clone();
             let engine_for_quit = app_engine.clone();
             let engine_for_status = app_engine.clone();
             let tray_for_status = app_tray.clone();
+            let update_rx_check = app_entity.read(cx).update_event_rx.clone();
+            let usb_reset_rx_check = app_entity.read(cx).usb_reset_rx.clone();
             cx.spawn(async move |cx| {
                 let mut last_tray_disconnected = false;
+                let startup_check_due = Instant::now() + Duration::from_secs(5);
+                let mut did_startup_check = false;
+                let mut last_periodic_check = Instant::now();
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(80))
@@ -378,6 +452,44 @@ fn main() {
                         last_tray_disconnected = status.input_reconnecting;
                         cx.update(|_cx| {
                             tray_for_status.set_mic_disconnected(last_tray_disconnected);
+                        });
+                    }
+                    let now = Instant::now();
+                    if !did_startup_check && now >= startup_check_due {
+                        did_startup_check = true;
+                        last_periodic_check = now;
+                        cx.update(|cx| {
+                            tray_entity.update(cx, |app, cx| {
+                                app.maybe_auto_check_for_updates();
+                                cx.notify();
+                            });
+                        });
+                    } else if did_startup_check
+                        && now.saturating_duration_since(last_periodic_check)
+                            >= UPDATE_CHECK_INTERVAL
+                    {
+                        last_periodic_check = now;
+                        cx.update(|cx| {
+                            tray_entity.update(cx, |app, cx| {
+                                app.maybe_auto_check_for_updates();
+                                cx.notify();
+                            });
+                        });
+                    }
+                    if !update_rx_check.is_empty() {
+                        cx.update(|cx| {
+                            tray_entity.update(cx, |app, cx| {
+                                app.poll_update_events(cx);
+                                cx.notify();
+                            });
+                        });
+                    }
+                    if !usb_reset_rx_check.is_empty() {
+                        cx.update(|cx| {
+                            tray_entity.update(cx, |app, cx| {
+                                app.poll_usb_reset_events();
+                                cx.notify();
+                            });
                         });
                     }
                     while let Ok(cmd) = tray_rx.try_recv() {
@@ -395,10 +507,48 @@ fn main() {
                                     }
                                 });
                             }
+                            TrayCommand::OpenForUpdate => {
+                                let status = engine_for_status.status();
+                                cx.update(|cx| {
+                                    tray_entity.update(cx, |app, cx| {
+                                        app.sync_reconnected_input_device(&status);
+                                        if matches!(
+                                            app.update_state,
+                                            updater::UpdateState::Available(_)
+                                        ) {
+                                            app.profile.dismissed_update_version = None;
+                                            app.save_profile_metadata_only();
+                                        }
+                                        app.screen = AppScreen::Dashboard;
+                                        cx.notify();
+                                    });
+                                    if cx.windows().is_empty() {
+                                        open_main_window(tray_entity.clone(), cx);
+                                    } else {
+                                        cx.activate(true);
+                                    }
+                                });
+                            }
                             TrayCommand::ToggleBypass => {
                                 cx.update(|cx| {
                                     tray_entity.update(cx, |app, cx| {
                                         app.toggle_master_bypass();
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            TrayCommand::ReconnectAudio => {
+                                cx.update(|cx| {
+                                    tray_entity.update(cx, |app, cx| {
+                                        app.reconnect_audio();
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            TrayCommand::ResetMicUsb => {
+                                cx.update(|cx| {
+                                    tray_entity.update(cx, |app, cx| {
+                                        app.reset_mic_usb_device();
                                         cx.notify();
                                     });
                                 });
