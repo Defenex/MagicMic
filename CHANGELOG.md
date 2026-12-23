@@ -10,6 +10,8 @@ During releases, `scripts/release-notes.ps1` uses this file for the GitHub Relea
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-23
+
 ### Added
 - **Auto-updater**: Check for new GitHub releases, verify downloads with SHA-256 against `SHA256SUMS.txt`, swap executables safely before relaunch, and open release notes from the app.
 - **USB mic reset**: Added an elevated "Reset Mic USB Device (Admin)..." action in the tray and Settings to restart wedged USB audio interfaces via `pnputil.exe`.
