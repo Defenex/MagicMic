@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -92,26 +94,36 @@ jobs:
           $hashes | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding utf8
           Get-ChildItem "dist" | Format-Table Name, Length -AutoSize
 
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          pwsh -NoProfile -File scripts/release-notes.ps1 `
+            -Tag $env:RELEASE_TAG `
+            -OutputPath $notesPath
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: MagicMic ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: false
           prerelease: ${{ inputs.prerelease || false }}
           files: dist/*
 
-      - name: Bump main to next dev version
+      - name: Bump main to next dev version and update changelog
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           IS_PRERELEASE: ${{ inputs.prerelease || false }}
         run: |
           if ($env:IS_PRERELEASE -eq 'true') {
-            Write-Host "Prerelease workflow_dispatch input is true; skipping version bump on main."
+            Write-Host "Prerelease workflow_dispatch input is true; skipping version bump and changelog update on main."
             exit 0
           }
           if ($env:RELEASE_TAG -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
-            Write-Host "Tag '$($env:RELEASE_TAG)' is not a stable vX.Y.Z release; skipping version bump on main."
+            Write-Host "Tag '$($env:RELEASE_TAG)' is not a stable vX.Y.Z release; skipping version bump and changelog update on main."
             exit 0
           }
 
@@ -123,6 +135,12 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
+          # Capture the release notes from the checkout (promoting [Unreleased] or git-log fallback).
+          pwsh -NoProfile -File scripts/release-notes.ps1 `
+            -Tag $env:RELEASE_TAG `
+            -UpdateChangelog
+
+          $didBump = $false
           $cargoToml = Get-Content -Raw -Path "Cargo.toml"
           $wsMatch = [regex]::Match(
             $cargoToml,
@@ -136,25 +154,30 @@ jobs:
           $curMinor = [int]$wsMatch.Groups[3].Value
           if ($curMajor -gt $relMajor -or ($curMajor -eq $relMajor -and $curMinor -ge $nextMinor)) {
             Write-Host "main is already at $curMajor.$curMinor.x (>= $targetVersion); skipping version bump."
-            exit 0
+          } else {
+            $updatedToml = $cargoToml.Substring(0, $wsMatch.Groups[1].Index + $wsMatch.Groups[1].Length) +
+              $targetVersion +
+              $cargoToml.Substring($wsMatch.Groups[5].Index)
+            [System.IO.File]::WriteAllText((Resolve-Path "Cargo.toml"), $updatedToml)
+
+            cargo update --workspace --offline
+            cargo metadata --locked --no-deps --format-version 1 | Out-Null
+            $didBump = $true
           }
-
-          $updatedToml = $cargoToml.Substring(0, $wsMatch.Groups[1].Index + $wsMatch.Groups[1].Length) +
-            $targetVersion +
-            $cargoToml.Substring($wsMatch.Groups[5].Index)
-          [System.IO.File]::WriteAllText((Resolve-Path "Cargo.toml"), $updatedToml)
-
-          cargo update --workspace --offline
-          cargo metadata --locked --no-deps --format-version 1 | Out-Null
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
+          git add Cargo.toml Cargo.lock CHANGELOG.md
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "No version changes to commit."
+            Write-Host "No version or changelog changes to commit."
             exit 0
           }
 
-          git commit -m "chore: bump workspace version to v$targetVersion [skip ci]"
+          $commitMsg = if ($didBump) {
+            "chore: bump workspace version to v$targetVersion and update changelog [skip ci]"
+          } else {
+            "chore: update CHANGELOG.md for $($env:RELEASE_TAG) [skip ci]"
+          }
+          git commit -m $commitMsg
           git push origin main
